@@ -14,6 +14,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,21 +43,30 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,6 +76,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,6 +87,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -104,30 +117,37 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.nanoagent.app.ai.AiCoreStatus
 import com.nanoagent.app.ai.ModelAvailability
+import com.nanoagent.app.ai.SubAgentState
 import com.nanoagent.app.data.attachments.AttachmentManager
 import com.nanoagent.app.data.db.AttachmentRef
 import com.nanoagent.app.data.db.AttachmentType
 import com.nanoagent.app.data.db.ChatMessageEntity
+import com.nanoagent.app.data.db.SessionType
 import com.nanoagent.app.data.db.ToolTrace
+import com.nanoagent.app.data.settings.ModelTierPreference
 import com.nanoagent.app.ui.components.ModelSelectorDropdown
 import kotlinx.coroutines.launch
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
     attachmentManager: AttachmentManager,
     onOpenVoiceMode: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenNotesAndMemories: () -> Unit
+    onOpenNotesAndMemories: () -> Unit,
+    onOpenControlBrain: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val listState = rememberLazyListState()
 
-    val sessions by viewModel.sessions.collectAsStateWithLifecycle()
+    val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
+    val regularConversations by viewModel.regularConversations.collectAsStateWithLifecycle()
+    val runningAgents by viewModel.runningAgents.collectAsStateWithLifecycle()
+    val bgMemoryStatus by viewModel.backgroundMemoryStatus.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -137,7 +157,16 @@ fun ChatScreen(
     var inputText by remember { mutableStateOf("") }
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSpinOffChatDialog by remember { mutableStateOf(false) }
+    var showSpawnAgentDialog by remember { mutableStateOf(false) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val activeSessionType = activeSession?.sessionType ?: if (uiState.activeSessionId == SessionType.MAIN_CONTROL_SESSION_ID) {
+        SessionType.MAIN_CONTROL
+    } else {
+        SessionType.REGULAR_CHAT
+    }
+    val activeSubAgent = runningAgents.firstOrNull { it.id == uiState.activeSessionId }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4)
@@ -195,8 +224,8 @@ fun ChatScreen(
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
-                Spacer(Modifier.height(16.dp))
+            ModalDrawerSheet(modifier = Modifier.width(316.dp)) {
+                Spacer(Modifier.height(14.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -218,16 +247,344 @@ fun ChatScreen(
                         )
                     }
                     IconButton(onClick = {
-                        viewModel.createNewSession()
                         scope.launch { drawerState.close() }
+                        onOpenSettings()
                     }) {
-                        Icon(Icons.Default.Add, contentDescription = "New chat")
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
+
+                // Pinned Persistent Main Control Agent
                 NavigationDrawerItem(
-                    label = { Text("Notes & Agent Memories") },
+                    label = {
+                        Column {
+                            Text(
+                                text = "Main Control Agent",
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Persistent • MEMORY.md & Tools",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    icon = {
+                        Icon(
+                            Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    badge = {
+                        IconButton(
+                            onClick = {
+                                scope.launch { drawerState.close() }
+                                onOpenControlBrain()
+                            },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Memory,
+                                contentDescription = "Edit System Prompt & MEMORY.md",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    },
+                    selected = uiState.activeSessionId == SessionType.MAIN_CONTROL_SESSION_ID,
+                    onClick = {
+                        viewModel.openMainControlAgent()
+                        scope.launch { drawerState.close() }
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+
+                // Quick Spin-Off Buttons: Regular Model Chat OR Autonomous Sub-Agent
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            showSpinOffChatDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Regular Chat", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            showSpawnAgentDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.SmartToy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Spawn Agent", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+
+                // Unified scrollable drawer list: Running Agents + All Conversations
+                LazyColumn(modifier = Modifier.weight(1f)) {
+                    item(key = "header_running_agents") {
+                        Text(
+                            text = "Running Agents",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    // Always-present Background Memory & Context Compaction Agent
+                    item(key = "bg_memory_agent") {
+                        NavigationDrawerItem(
+                            label = {
+                                Column {
+                                    Text(
+                                        text = "Memory Daemon (${bgMemoryStatus.modelLabel})",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = bgMemoryStatus.statusText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            },
+                            icon = {
+                                if (bgMemoryStatus.isSyncing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Default.Memory,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                            },
+                            badge = {
+                                IconButton(
+                                    onClick = { viewModel.triggerBackgroundMemorySync() },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Refresh,
+                                        contentDescription = "Compact memory now",
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            },
+                            selected = false,
+                            onClick = {
+                                scope.launch { drawerState.close() }
+                                onOpenControlBrain()
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    // Spawned Sub-Agents (live running + recent completed)
+                    items(runningAgents, key = { "agent_${it.id}" }) { agent ->
+                        val isActiveRun = agent.state == SubAgentState.RUNNING || agent.state == SubAgentState.QUEUED
+                        NavigationDrawerItem(
+                            label = {
+                                Column {
+                                    Text(
+                                        text = agent.name,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = if (isActiveRun) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                    Text(
+                                        text = "${agent.modelTier.shortName} • ${agent.liveStatus}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (agent.state == SubAgentState.FAILED) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            },
+                            icon = {
+                                when (agent.state) {
+                                    SubAgentState.RUNNING, SubAgentState.QUEUED -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    }
+                                    SubAgentState.COMPLETED -> {
+                                        Icon(
+                                            Icons.Default.CheckCircle,
+                                            contentDescription = "Completed",
+                                            tint = MaterialTheme.colorScheme.tertiary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    SubAgentState.FAILED -> {
+                                        Icon(
+                                            Icons.Default.ErrorOutline,
+                                            contentDescription = "Failed",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    SubAgentState.CANCELLED -> {
+                                        Icon(
+                                            Icons.Default.Cancel,
+                                            contentDescription = "Cancelled",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            },
+                            badge = {
+                                if (isActiveRun) {
+                                    IconButton(
+                                        onClick = { viewModel.cancelBackgroundAgent(agent.id) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Stop,
+                                            contentDescription = "Cancel agent",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else {
+                                    IconButton(
+                                        onClick = { viewModel.deleteSession(agent.id) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete agent thread",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            },
+                            selected = agent.id == uiState.activeSessionId,
+                            onClick = {
+                                viewModel.selectSession(agent.id)
+                                scope.launch { drawerState.close() }
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    item(key = "divider_conversations") {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                        Text(
+                            text = "Regular Conversations",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    if (regularConversations.isEmpty()) {
+                        item(key = "empty_regular_chats") {
+                            Text(
+                                text = "Tap '+ Regular Chat' to spin off a standalone model chat without Control Agent memory.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
+                            )
+                        }
+                    } else {
+                        items(regularConversations, key = { it.id }) { session ->
+                            val modelTag = session.modelTierName?.let {
+                                runCatching { ModelTierPreference.valueOf(it).shortName }.getOrNull()
+                            }
+                            NavigationDrawerItem(
+                                label = {
+                                    Column {
+                                        Text(
+                                            text = session.title,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (modelTag != null) {
+                                            Text(
+                                                text = modelTag,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                },
+                                icon = {
+                                    Icon(
+                                        Icons.Default.ChatBubbleOutline,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                selected = session.id == uiState.activeSessionId,
+                                onClick = {
+                                    viewModel.selectSession(session.id)
+                                    scope.launch { drawerState.close() }
+                                },
+                                badge = {
+                                    IconButton(
+                                        onClick = { viewModel.deleteSession(session.id) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete chat",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                NavigationDrawerItem(
+                    label = { Text("Control Agent Brain (Prompt & MEMORY.md)") },
+                    icon = { Icon(Icons.Default.Memory, contentDescription = null) },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onOpenControlBrain()
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+                NavigationDrawerItem(
+                    label = { Text("Notes & Saved Memories") },
                     icon = { Icon(Icons.Default.BookmarkBorder, contentDescription = null) },
                     selected = false,
                     onClick = {
@@ -236,56 +593,7 @@ fun ChatScreen(
                     },
                     modifier = Modifier.padding(horizontal = 12.dp)
                 )
-                NavigationDrawerItem(
-                    label = { Text("Advanced Settings & Models") },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                    selected = false,
-                    onClick = {
-                        scope.launch { drawerState.close() }
-                        onOpenSettings()
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp)
-                )
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-                Text(
-                    text = "Conversations",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
-                )
-
-                LazyColumn(modifier = Modifier.weight(1f)) {
-                    items(sessions, key = { it.id }) { session ->
-                        NavigationDrawerItem(
-                            label = {
-                                Text(
-                                    text = session.title,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            selected = session.id == uiState.activeSessionId,
-                            onClick = {
-                                viewModel.selectSession(session.id)
-                                scope.launch { drawerState.close() }
-                            },
-                            badge = {
-                                IconButton(
-                                    onClick = { viewModel.deleteSession(session.id) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.DeleteOutline,
-                                        contentDescription = "Delete chat",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            },
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
-                        )
-                    }
-                }
+                Spacer(Modifier.height(8.dp))
             }
         }
     ) {
@@ -319,11 +627,36 @@ fun ChatScreen(
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("Advanced Settings") },
-                                    leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                                    text = { Text("Control Agent Brain (Prompt & MEMORY.md)") },
+                                    leadingIcon = { Icon(Icons.Default.Memory, contentDescription = null) },
                                     onClick = {
                                         showOverflowMenu = false
-                                        onOpenSettings()
+                                        onOpenControlBrain()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Spin Off Regular Model Chat") },
+                                    leadingIcon = { Icon(Icons.Default.ChatBubbleOutline, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showSpinOffChatDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Spawn Background Agent") },
+                                    leadingIcon = { Icon(Icons.Default.SmartToy, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showSpawnAgentDialog = true
+                                    }
+                                )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("Hands-Free Voice Mode") },
+                                    leadingIcon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenVoiceMode()
                                     }
                                 )
                                 DropdownMenuItem(
@@ -335,20 +668,11 @@ fun ChatScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Hands-Free Voice Mode") },
-                                    leadingIcon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
+                                    text = { Text("Advanced Settings") },
+                                    leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
                                     onClick = {
                                         showOverflowMenu = false
-                                        onOpenVoiceMode()
-                                    }
-                                )
-                                HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = { Text("New Conversation") },
-                                    leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        viewModel.createNewSession()
+                                        onOpenSettings()
                                     }
                                 )
                             }
@@ -360,7 +684,11 @@ fun ChatScreen(
                 ChatComposerBar(
                     text = inputText,
                     onTextChange = { inputText = it },
-                    placeholder = "Ask ${settings.modelTier.shortName}...",
+                    placeholder = when (activeSessionType) {
+                        SessionType.MAIN_CONTROL -> "Message Main Control Agent..."
+                        SessionType.SUB_AGENT -> "Follow up with ${activeSession?.title ?: "Sub-Agent"}..."
+                        else -> "Ask ${settings.modelTier.shortName} (Regular Chat)..."
+                    },
                     pendingAttachments = uiState.pendingAttachments,
                     isImportingAttachment = uiState.isImportingAttachment,
                     isGenerating = uiState.isGenerating,
@@ -380,6 +708,93 @@ fun ChatScreen(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
+                // Context-aware strip: clearly distinguishes Main Control Agent vs Regular Model Chat vs Sub-Agent
+                Surface(
+                    color = when (activeSessionType) {
+                        SessionType.MAIN_CONTROL -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        SessionType.SUB_AGENT -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+                        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = when (activeSessionType) {
+                                    SessionType.MAIN_CONTROL -> Icons.Default.AutoAwesome
+                                    SessionType.SUB_AGENT -> Icons.Default.SmartToy
+                                    else -> Icons.Default.ChatBubbleOutline
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = when (activeSessionType) {
+                                    SessionType.MAIN_CONTROL -> if (bgMemoryStatus.isSyncing) {
+                                        "Main Control Agent • Syncing MEMORY.md..."
+                                    } else {
+                                        "Main Control Agent • Persistent Memory"
+                                    }
+                                    SessionType.SUB_AGENT -> {
+                                        val st = activeSubAgent?.liveStatus ?: activeSession?.agentStatus ?: "Agent"
+                                        "${activeSession?.title ?: "Sub-Agent"} • $st"
+                                    }
+                                    else -> "Regular Model Chat • No Control Memory"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (activeSessionType == SessionType.MAIN_CONTROL) {
+                            TextButton(
+                                onClick = onOpenControlBrain,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Brain & MEMORY.md", style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (activeSubAgent != null &&
+                                    (activeSubAgent.state == SubAgentState.RUNNING || activeSubAgent.state == SubAgentState.QUEUED)
+                                ) {
+                                    TextButton(
+                                        onClick = { viewModel.cancelBackgroundAgent(activeSubAgent.id) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                    ) {
+                                        Text(
+                                            "Cancel",
+                                            color = MaterialTheme.colorScheme.error,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                                TextButton(
+                                    onClick = viewModel::openMainControlAgent,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Control Agent", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 ActiveModelStatusBanner(
                     status = activeStatus,
                     onDownloadClick = viewModel::downloadActiveModel,
@@ -507,6 +922,127 @@ fun ChatScreen(
                 )
             }
         }
+    }
+
+    if (showSpinOffChatDialog) {
+        var selectedTier by remember { mutableStateOf(settings.modelTier) }
+        AlertDialog(
+            onDismissRequest = { showSpinOffChatDialog = false },
+            title = { Text("Spin Off Regular Model Chat") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Starts a clean, standalone chat without the Main Control Agent's MEMORY.md, background memory daemon, or control-agent tools.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ModelTierPreference.entries.forEach { tier ->
+                            FilterChip(
+                                selected = selectedTier == tier,
+                                onClick = { selectedTier = tier },
+                                label = { Text(tier.shortName, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSpinOffChatDialog = false
+                        viewModel.spinOffRegularModelChat(selectedTier)
+                    }
+                ) {
+                    Text("Start Regular Chat")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSpinOffChatDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showSpawnAgentDialog) {
+        var agentName by remember { mutableStateOf("") }
+        var agentTask by remember { mutableStateOf("") }
+        var agentModel by remember { mutableStateOf(ModelTierPreference.GEMMA4_E2B_PREVIEW) }
+        AlertDialog(
+            onDismissRequest = { showSpawnAgentDialog = false },
+            title = { Text("Spawn Background Sub-Agent") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Runs autonomously in the background, streams live status in Running Agents, and reports its summary back to your Main Control Agent.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = agentName,
+                        onValueChange = { agentName = it },
+                        label = { Text("Agent Name (e.g. Researcher, Planner)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = agentTask,
+                        onValueChange = { agentTask = it },
+                        label = { Text("Task Instructions") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "Model",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            ModelTierPreference.GEMMA4_E4B_PREVIEW,
+                            ModelTierPreference.GEMMA4_E2B_PREVIEW,
+                            ModelTierPreference.STABLE_FAST,
+                            ModelTierPreference.LITERT_GEMMA4_E2B,
+                            ModelTierPreference.LITERT_QWEN3_0_6B
+                        ).forEach { tier ->
+                            FilterChip(
+                                selected = agentModel == tier,
+                                onClick = { agentModel = tier },
+                                label = { Text(tier.shortName, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = agentTask.isNotBlank(),
+                    onClick = {
+                        showSpawnAgentDialog = false
+                        viewModel.spawnBackgroundAgent(
+                            name = agentName.ifBlank { "Worker Agent" },
+                            taskPrompt = agentTask,
+                            modelTier = agentModel,
+                            openImmediately = true
+                        )
+                    }
+                ) {
+                    Text("Spawn Agent")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSpawnAgentDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

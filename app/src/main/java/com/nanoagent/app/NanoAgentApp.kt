@@ -2,14 +2,18 @@ package com.nanoagent.app
 
 import android.app.Application
 import com.nanoagent.app.ai.AgentOrchestrator
+import com.nanoagent.app.ai.AgentRuntimeManager
 import com.nanoagent.app.ai.AiCoreModelManager
+import com.nanoagent.app.ai.BackgroundMemoryEngine
 import com.nanoagent.app.ai.LiteRtModelManager
 import com.nanoagent.app.data.attachments.AttachmentManager
 import com.nanoagent.app.data.db.NanoAgentDatabase
+import com.nanoagent.app.data.memory.PersistentMemoryStore
 import com.nanoagent.app.data.models.ModelDownloadManager
 import com.nanoagent.app.data.settings.SettingsRepository
 import com.nanoagent.app.data.updates.AppUpdateManager
 import com.nanoagent.app.tools.ToolRegistry
+import com.nanoagent.app.tools.createControlAgentTools
 import com.nanoagent.app.tools.createDeviceTools
 import com.nanoagent.app.tools.createMemoryTools
 import com.nanoagent.app.tools.createNotesTools
@@ -30,23 +34,46 @@ class AppContainer(application: Application) {
     val attachmentManager: AttachmentManager = AttachmentManager(application)
     val modelDownloadManager: ModelDownloadManager = ModelDownloadManager(application)
     val appUpdateManager: AppUpdateManager = AppUpdateManager(application)
+    val persistentMemoryStore: PersistentMemoryStore = PersistentMemoryStore(application)
 
     val modelManager: AiCoreModelManager = AiCoreModelManager()
     val liteRtModelManager: LiteRtModelManager = LiteRtModelManager(application, modelDownloadManager)
 
+    lateinit var orchestrator: AgentOrchestrator
+        private set
+
+    val agentRuntimeManager: AgentRuntimeManager = AgentRuntimeManager(
+        chatDao = database.chatDao(),
+        settingsRepository = settingsRepository,
+        orchestratorProvider = { orchestrator }
+    )
+
     val toolRegistry: ToolRegistry = ToolRegistry(
-        tools = createDeviceTools(application) +
+        tools = createControlAgentTools(persistentMemoryStore, agentRuntimeManager) +
+            createDeviceTools(application) +
             createNotesTools(database.noteDao()) +
             createMemoryTools(database.memoryDao()) +
             createWebSearchTools()
     )
 
-    val orchestrator: AgentOrchestrator = AgentOrchestrator(
-        modelManager = modelManager,
+    init {
+        orchestrator = AgentOrchestrator(
+            modelManager = modelManager,
+            liteRtModelManager = liteRtModelManager,
+            toolRegistry = toolRegistry,
+            memoryDao = database.memoryDao(),
+            persistentMemoryStore = persistentMemoryStore,
+            attachmentManager = attachmentManager
+        )
+    }
+
+    val backgroundMemoryEngine: BackgroundMemoryEngine = BackgroundMemoryEngine(
+        chatDao = database.chatDao(),
+        memoryStore = persistentMemoryStore,
+        settingsRepository = settingsRepository,
+        aiCoreModelManager = modelManager,
         liteRtModelManager = liteRtModelManager,
-        toolRegistry = toolRegistry,
-        memoryDao = database.memoryDao(),
-        attachmentManager = attachmentManager
+        toolRegistry = toolRegistry
     )
 
     val sileroVadHelper: SileroVadHelper = SileroVadHelper(modelDownloadManager)
@@ -70,6 +97,7 @@ class AppContainer(application: Application) {
         platformTts = platformTtsEngine,
         bargeInMonitor = bargeInMonitor,
         orchestrator = orchestrator,
+        backgroundMemoryEngine = backgroundMemoryEngine,
         chatDao = database.chatDao(),
         settingsRepository = settingsRepository
     )
@@ -87,6 +115,8 @@ class NanoAgentApp : Application() {
     override fun onTerminate() {
         super.onTerminate()
         container.voiceCoordinator.close()
+        container.agentRuntimeManager.close()
+        container.backgroundMemoryEngine.close()
         container.sileroVadHelper.close()
         container.modelManager.close()
         container.liteRtModelManager.close()

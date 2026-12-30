@@ -34,12 +34,23 @@ data class ToolTrace(
     val isError: Boolean = false
 )
 
+object SessionType {
+    const val MAIN_CONTROL = "MAIN_CONTROL"
+    const val REGULAR_CHAT = "REGULAR_CHAT"
+    const val SUB_AGENT = "SUB_AGENT"
+
+    const val MAIN_CONTROL_SESSION_ID = "main_control_agent"
+}
+
 @Entity(tableName = "chat_sessions")
 data class ChatSessionEntity(
     @PrimaryKey val id: String,
     val title: String,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val sessionType: String = SessionType.REGULAR_CHAT,
+    val modelTierName: String? = null,
+    val agentStatus: String? = null
 )
 
 @Entity(

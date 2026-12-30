@@ -225,7 +225,8 @@ class LiteRtModelManager(
         settings: AgentSettings,
         toolRegistry: ToolRegistry,
         voiceMode: Boolean = false,
-        sessionId: String = ""
+        sessionId: String = "",
+        includeControlTools: Boolean = false
     ): Flow<AgentStreamEvent> = channelFlow {
         val ready = checkAndPrepare(settings)
         if (!ready) {
@@ -240,7 +241,7 @@ class LiteRtModelManager(
                     return@withLock
                 }
 
-                val enabledTools = toolRegistry.getEnabledTools(settings)
+                val enabledTools = toolRegistry.getEnabledTools(settings, includeControlTools = includeControlTools)
                 val toolTraces = mutableListOf<ToolTrace>()
                 val thoughtBuilder = StringBuilder()
                 val finalTextBuilder = StringBuilder()
@@ -294,6 +295,7 @@ class LiteRtModelManager(
                                 agentTool = agentTool,
                                 toolRegistry = toolRegistry,
                                 settingsProvider = { activeTurnSettings ?: settings },
+                                includeControlTools = includeControlTools,
                                 json = json,
                                 onStarted = { name, argsSummary ->
                                     activeToolStarted?.invoke(name, argsSummary)
@@ -452,6 +454,7 @@ class LiteRtModelManager(
         private val agentTool: AgentTool,
         private val toolRegistry: ToolRegistry,
         private val settingsProvider: () -> AgentSettings,
+        private val includeControlTools: Boolean,
         private val json: Json,
         private val onStarted: (String, String) -> Unit,
         private val onFinished: (ToolTrace) -> Unit
@@ -484,7 +487,7 @@ class LiteRtModelManager(
             onStarted(agentTool.name, argsSummary)
 
             val result = runBlocking {
-                toolRegistry.execute(agentTool.name, argMap, settingsProvider())
+                toolRegistry.execute(agentTool.name, argMap, settingsProvider(), includeControlTools)
             }
             onFinished(
                 ToolTrace(

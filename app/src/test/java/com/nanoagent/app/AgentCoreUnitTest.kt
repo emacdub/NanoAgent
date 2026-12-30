@@ -151,4 +151,30 @@ class AgentCoreUnitTest {
         assertEquals("1.1.42", parsedGh.versionName)
         assertEquals("https://github.com/org/repo/releases/download/v1.1.42/NanoAgent.apk", parsedGh.apkUrl)
     }
+
+    @Test
+    fun backgroundMemoryEngine_parsesDigestAndMemoryUpdates() {
+        val raw = """
+            [DIGEST]
+            - User is building an Android AI agent called NanoAgent.
+            - Prior turns covered voice latency and OTA updates.
+
+            [MEMORY_UPDATES]
+            - User prefers fast on-device models like Gemma 4 E2B for background compaction.
+            - Primary workspace is NanoAgent on Android.
+        """.trimIndent()
+
+        val parsed = com.nanoagent.app.ai.BackgroundMemoryEngine.parseCompactionOutput(raw)
+        assertTrue(parsed.digest.contains("NanoAgent"))
+        assertEquals(2, parsed.memoryBullets.size)
+        assertTrue(parsed.memoryBullets[0].contains("Gemma 4 E2B"))
+    }
+
+    @Test
+    fun persistentMemoryStore_trimsWithinContextBudget() {
+        val longText = "A".repeat(4000)
+        val trimmed = com.nanoagent.app.data.memory.PersistentMemoryStore.trimToBudget(longText, 500)
+        assertTrue(trimmed.length <= 510)
+        assertTrue(trimmed.contains("trimmed to context budget"))
+    }
 }

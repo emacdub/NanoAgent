@@ -77,7 +77,8 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
-    onOpenNotesAndMemories: () -> Unit
+    onOpenNotesAndMemories: () -> Unit,
+    onOpenControlBrain: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -496,11 +497,18 @@ fun SettingsScreen(
             }
 
             // 7. System Prompt & Storage
-            SectionCard(title = "Agent Persona & Data") {
+            SectionCard(title = "Control Agent Brain & Regular Chat Prompt") {
+                Button(
+                    onClick = onOpenControlBrain,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Edit Main Control Agent Prompt, MEMORY.md & Background Model")
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 OutlinedTextField(
                     value = promptDraft,
                     onValueChange = { promptDraft = it },
-                    label = { Text("System Instructions") },
+                    label = { Text("Regular Chat Default System Prompt") },
                     minLines = 3,
                     maxLines = 6,
                     modifier = Modifier.fillMaxWidth()

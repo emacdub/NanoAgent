@@ -191,7 +191,9 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun clearAllChats() {
         viewModelScope.launch {
-            container.database.chatDao().clearAllSessions()
+            container.database.chatDao().clearNonMainSessions()
+            container.database.chatDao().clearSessionMessages(com.nanoagent.app.data.db.SessionType.MAIN_CONTROL_SESSION_ID)
+            container.persistentMemoryStore.clearContextDigest()
         }
     }
 

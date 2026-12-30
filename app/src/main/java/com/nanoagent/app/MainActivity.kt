@@ -20,6 +20,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.nanoagent.app.ui.agent.ControlAgentBrainScreen
 import com.nanoagent.app.ui.chat.ChatScreen
 import com.nanoagent.app.ui.chat.ChatViewModel
 import com.nanoagent.app.ui.notes.NotesAndMemoriesScreen
@@ -33,6 +34,7 @@ object Routes {
     const val VOICE = "voice"
     const val SETTINGS = "settings"
     const val NOTES_MEMORY = "notes_memory"
+    const val CONTROL_BRAIN = "control_brain"
 }
 
 class MainActivity : ComponentActivity() {
@@ -89,7 +91,8 @@ private fun NanoAgentNavHost(container: AppContainer) {
                 attachmentManager = container.attachmentManager,
                 onOpenVoiceMode = ::openHandsFreeVoice,
                 onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                onOpenNotesAndMemories = { navController.navigate(Routes.NOTES_MEMORY) }
+                onOpenNotesAndMemories = { navController.navigate(Routes.NOTES_MEMORY) },
+                onOpenControlBrain = { navController.navigate(Routes.CONTROL_BRAIN) }
             )
         }
 
@@ -115,7 +118,8 @@ private fun NanoAgentNavHost(container: AppContainer) {
             SettingsScreen(
                 viewModel = settingsViewModel,
                 onBack = { navController.popBackStack() },
-                onOpenNotesAndMemories = { navController.navigate(Routes.NOTES_MEMORY) }
+                onOpenNotesAndMemories = { navController.navigate(Routes.NOTES_MEMORY) },
+                onOpenControlBrain = { navController.navigate(Routes.CONTROL_BRAIN) }
             )
         }
 
@@ -123,6 +127,13 @@ private fun NanoAgentNavHost(container: AppContainer) {
             NotesAndMemoriesScreen(
                 noteDao = container.database.noteDao(),
                 memoryDao = container.database.memoryDao(),
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.CONTROL_BRAIN) {
+            ControlAgentBrainScreen(
+                container = container,
                 onBack = { navController.popBackStack() }
             )
         }

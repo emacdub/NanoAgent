@@ -51,6 +51,9 @@ class SettingsRepository(private val context: Context) {
         val ENABLE_MEMORY_TOOLS = booleanPreferencesKey("enable_memory_tools")
         val ENABLE_WEB_SEARCH_TOOLS = booleanPreferencesKey("enable_web_search_tools")
         val STRICT_OFFLINE_MODE = booleanPreferencesKey("strict_offline_mode")
+        val CONTROL_AGENT_SYSTEM_PROMPT = stringPreferencesKey("control_agent_system_prompt")
+        val BACKGROUND_MEMORY_MODEL_TIER = stringPreferencesKey("background_memory_model_tier")
+        val ENABLE_AUTO_BACKGROUND_MEMORY = booleanPreferencesKey("enable_auto_background_memory")
         val UPDATE_MANIFEST_URL = stringPreferencesKey("update_manifest_url")
     }
 
@@ -89,6 +92,12 @@ class SettingsRepository(private val context: Context) {
             enableMemoryTools = prefs[Keys.ENABLE_MEMORY_TOOLS] ?: true,
             enableWebSearchTools = prefs[Keys.ENABLE_WEB_SEARCH_TOOLS] ?: true,
             strictOfflineMode = prefs[Keys.STRICT_OFFLINE_MODE] ?: false,
+            controlAgentSystemPrompt = prefs[Keys.CONTROL_AGENT_SYSTEM_PROMPT]?.takeIf { it.isNotBlank() }
+                ?: AgentSettings.DEFAULT_CONTROL_AGENT_SYSTEM_PROMPT,
+            backgroundMemoryModelTier = prefs[Keys.BACKGROUND_MEMORY_MODEL_TIER]
+                ?.let { runCatching { ModelTierPreference.valueOf(it) }.getOrNull() }
+                ?: ModelTierPreference.GEMMA4_E2B_PREVIEW,
+            enableAutoBackgroundMemory = prefs[Keys.ENABLE_AUTO_BACKGROUND_MEMORY] ?: true,
             updateManifestUrl = prefs[Keys.UPDATE_MANIFEST_URL]?.takeIf { it.isNotBlank() }
                 ?: AgentSettings.DEFAULT_UPDATE_MANIFEST_URL
         )
@@ -131,6 +140,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.ENABLE_MEMORY_TOOLS] = updated.enableMemoryTools
             prefs[Keys.ENABLE_WEB_SEARCH_TOOLS] = updated.enableWebSearchTools
             prefs[Keys.STRICT_OFFLINE_MODE] = updated.strictOfflineMode
+            prefs[Keys.CONTROL_AGENT_SYSTEM_PROMPT] = updated.controlAgentSystemPrompt
+            prefs[Keys.BACKGROUND_MEMORY_MODEL_TIER] = updated.backgroundMemoryModelTier.name
+            prefs[Keys.ENABLE_AUTO_BACKGROUND_MEMORY] = updated.enableAutoBackgroundMemory
             prefs[Keys.UPDATE_MANIFEST_URL] = updated.updateManifestUrl
         }
     }

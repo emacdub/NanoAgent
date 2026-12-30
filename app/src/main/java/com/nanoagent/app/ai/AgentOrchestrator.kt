@@ -16,7 +16,9 @@ import com.nanoagent.app.data.db.AttachmentRef
 import com.nanoagent.app.data.db.AttachmentType
 import com.nanoagent.app.data.db.ChatMessageEntity
 import com.nanoagent.app.data.db.MemoryDao
+import com.nanoagent.app.data.db.SessionType
 import com.nanoagent.app.data.db.ToolTrace
+import com.nanoagent.app.data.memory.PersistentMemoryStore
 import com.nanoagent.app.data.settings.AgentSettings
 import com.nanoagent.app.tools.ToolRegistry
 import kotlinx.coroutines.flow.Flow
@@ -40,15 +42,19 @@ sealed interface AgentStreamEvent {
 }
 
 /**
- * Multi-turn on-device agentic orchestrator running on Gemma 4 E4B via Android AICore.
- * Supports streaming thoughts, streaming tokens, sentence chunking for low-latency TTS,
- * multimodal photo/PDF/file inputs, persistent memories, and multi-step tool calling.
+ * Multi-turn on-device agentic orchestrator running on Gemma 4 E4B/E2B via Android AICore
+ * or standalone LiteRT-LM models.
+ * - Main Control Agent sessions receive the dedicated Control Agent system prompt, permanent
+ *   MEMORY.md + rolling CONTEXT_DIGEST.md, and OpenClaw/Hermes agent control tools.
+ * - Regular Model Chats run cleanly without Control Agent memory/prompt baggage.
+ * - Spawned Sub-Agents run focused autonomous tasks without recursive control-agent tools.
  */
 class AgentOrchestrator(
     private val modelManager: AiCoreModelManager,
     private val liteRtModelManager: LiteRtModelManager,
     private val toolRegistry: ToolRegistry,
     private val memoryDao: MemoryDao,
+    private val persistentMemoryStore: PersistentMemoryStore,
     private val attachmentManager: AttachmentManager
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -81,10 +87,13 @@ class AgentOrchestrator(
         attachments: List<AttachmentRef>,
         settings: AgentSettings,
         voiceMode: Boolean = false,
-        sessionId: String = ""
+        sessionId: String = "",
+        sessionType: String = SessionType.REGULAR_CHAT
     ): Flow<AgentStreamEvent> = channelFlow {
+        val isMainControl = sessionType == SessionType.MAIN_CONTROL
+
         if (settings.modelTier.runtime == com.nanoagent.app.data.settings.LlmRuntimeBackend.LITERT_LM) {
-            val systemText = buildSystemPromptText(settings, voiceMode)
+            val systemText = buildSystemPromptText(settings, voiceMode, sessionType)
             liteRtModelManager.runTurn(
                 systemPromptText = systemText,
                 historyMessages = historyMessages,
@@ -93,7 +102,8 @@ class AgentOrchestrator(
                 settings = settings,
                 toolRegistry = toolRegistry,
                 voiceMode = voiceMode,
-                sessionId = sessionId
+                sessionId = sessionId,
+                includeControlTools = isMainControl
             ).collect { event -> send(event) }
             return@channelFlow
         }
@@ -109,16 +119,22 @@ class AgentOrchestrator(
             return@channelFlow
         }
 
-        val activeTools = toolRegistry.getEnabledTools(settings)
+        val activeTools = toolRegistry.getEnabledTools(settings, includeControlTools = isMainControl)
         val declarations = activeTools.map { it.declaration }
         val useTools = declarations.isNotEmpty() && modelManager.status.value.supportsFunctionCalling
 
-        val systemInstruction = SystemInstruction(buildSystemPromptText(settings, voiceMode))
+        val systemInstruction = SystemInstruction(buildSystemPromptText(settings, voiceMode, sessionType))
+        // Keep Main Control Agent sliding window tight because older turns are compacted in CONTEXT_DIGEST.md
+        val maxHistory = when {
+            voiceMode -> 6
+            isMainControl -> 8
+            else -> 12
+        }
         val conversationContents = buildConversationHistory(
             historyMessages = historyMessages,
             currentUserText = userText,
             currentAttachments = attachments,
-            maxHistoryMessages = if (voiceMode) 6 else 12
+            maxHistoryMessages = maxHistory
         )
         val toolTraces = mutableListOf<ToolTrace>()
         val thoughtBuilder = StringBuilder()
@@ -188,7 +204,8 @@ class AgentOrchestrator(
                         val execution = toolRegistry.execute(
                             toolName = call.name,
                             args = call.arguments,
-                            settings = settings
+                            settings = settings,
+                            includeControlTools = isMainControl
                         )
                         val trace = ToolTrace(
                             name = call.name,
@@ -271,26 +288,41 @@ class AgentOrchestrator(
 
     private suspend fun buildSystemPromptText(
         settings: AgentSettings,
-        voiceMode: Boolean
+        voiceMode: Boolean,
+        sessionType: String = SessionType.REGULAR_CHAT
     ): String {
         val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy h:mm a z"))
-        val maxMemories = if (voiceMode) 6 else 12
-        val memories = if (settings.enableMemoryTools) {
-            memoryDao.getAllMemories().take(maxMemories)
-        } else {
-            emptyList()
-        }
+        val isMainControl = sessionType == SessionType.MAIN_CONTROL
 
         val sb = StringBuilder()
-        sb.append(settings.systemPrompt.trim())
+        val basePrompt = if (isMainControl) {
+            settings.controlAgentSystemPrompt.trim().ifBlank { AgentSettings.DEFAULT_CONTROL_AGENT_SYSTEM_PROMPT }
+        } else {
+            settings.systemPrompt.trim().ifBlank { AgentSettings.DEFAULT_SYSTEM_PROMPT }
+        }
+        sb.append(basePrompt)
         sb.append("\nCurrent local time: ").append(now).append('.')
         if (voiceMode) {
             sb.append("\nLive voice mode: answer immediately in 1-2 short, natural spoken sentences without markdown or preamble.")
         }
-        if (memories.isNotEmpty()) {
-            sb.append("\nKnown user memories:")
-            for (memory in memories) {
-                sb.append("\n- ").append(memory.key).append(": ").append(memory.fact)
+
+        // Permanent MEMORY.md + Rolling Context Digest are injected ONLY into the Main Control Agent!
+        if (isMainControl) {
+            sb.append(
+                persistentMemoryStore.buildCompactInjectionBlock(
+                    maxMemoryChars = if (voiceMode) 1400 else 2200,
+                    maxDigestChars = if (voiceMode) 800 else 1300
+                )
+            )
+            if (settings.enableMemoryTools) {
+                val maxMemories = if (voiceMode) 4 else 8
+                val memories = memoryDao.getAllMemories().take(maxMemories)
+                if (memories.isNotEmpty()) {
+                    sb.append("\nStructured memory entries:")
+                    for (memory in memories) {
+                        sb.append("\n- ").append(memory.key).append(": ").append(memory.fact)
+                    }
+                }
             }
         }
         return sb.toString()

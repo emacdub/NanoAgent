@@ -20,8 +20,20 @@ interface ChatDao {
     @Query("UPDATE chat_sessions SET title = :title, updatedAt = :updatedAt WHERE id = :sessionId")
     suspend fun updateSessionMeta(sessionId: String, title: String, updatedAt: Long)
 
+    @Query("UPDATE chat_sessions SET agentStatus = :status, updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateAgentStatus(sessionId: String, status: String?, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE chat_sessions SET modelTierName = :modelTierName, updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateSessionModel(sessionId: String, modelTierName: String?, updatedAt: Long = System.currentTimeMillis())
+
     @Query("DELETE FROM chat_sessions WHERE id = :sessionId")
     suspend fun deleteSession(sessionId: String)
+
+    @Query("DELETE FROM chat_messages WHERE sessionId = :sessionId")
+    suspend fun clearSessionMessages(sessionId: String)
+
+    @Query("DELETE FROM chat_sessions WHERE sessionType != 'MAIN_CONTROL'")
+    suspend fun clearNonMainSessions()
 
     @Query("DELETE FROM chat_sessions")
     suspend fun clearAllSessions()
@@ -31,6 +43,9 @@ interface ChatDao {
 
     @Query("SELECT * FROM chat_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC, id ASC")
     suspend fun getMessages(sessionId: String): List<ChatMessageEntity>
+
+    @Query("SELECT * FROM chat_messages WHERE sessionId = :sessionId AND id > :afterId ORDER BY timestamp ASC, id ASC")
+    suspend fun getMessagesAfter(sessionId: String, afterId: Long): List<ChatMessageEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: ChatMessageEntity): Long

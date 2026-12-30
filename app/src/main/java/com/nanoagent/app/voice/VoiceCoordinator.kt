@@ -6,10 +6,12 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import com.nanoagent.app.ai.AgentOrchestrator
 import com.nanoagent.app.ai.AgentStreamEvent
+import com.nanoagent.app.ai.BackgroundMemoryEngine
 import com.nanoagent.app.ai.SentenceChunker
 import com.nanoagent.app.data.db.ChatDao
 import com.nanoagent.app.data.db.ChatMessageEntity
 import com.nanoagent.app.data.db.ChatSessionEntity
+import com.nanoagent.app.data.db.SessionType
 import com.nanoagent.app.data.settings.AgentSettings
 import com.nanoagent.app.data.settings.SettingsRepository
 import com.nanoagent.app.data.settings.SttEnginePreference
@@ -74,6 +76,7 @@ class VoiceCoordinator(
     private val platformTts: PlatformTtsEngine,
     private val bargeInMonitor: BargeInMonitor,
     private val orchestrator: AgentOrchestrator,
+    private val backgroundMemoryEngine: BackgroundMemoryEngine,
     private val chatDao: ChatDao,
     private val settingsRepository: SettingsRepository
 ) {
@@ -631,23 +634,40 @@ class VoiceCoordinator(
             var sentAnySentence = false
             try {
                 val now = System.currentTimeMillis()
-                // Read history first (fast local SQLite query), then persist session + user message
-                // concurrently on IO so disk writes NEVER delay LLM startup!
+                // Read history + session metadata first (fast local SQLite queries), then persist user message asynchronously
+                val existingSession = chatDao.getSession(activeSessionId)
+                val resolvedSessionType = existingSession?.sessionType ?: if (activeSessionId == SessionType.MAIN_CONTROL_SESSION_ID) {
+                    SessionType.MAIN_CONTROL
+                } else {
+                    SessionType.REGULAR_CHAT
+                }
                 val historyBeforeTurn = chatDao.getMessages(activeSessionId)
 
                 launch(Dispatchers.IO) {
-                    val existingSession = chatDao.getSession(activeSessionId)
                     if (existingSession == null) {
+                        val defaultTitle = if (resolvedSessionType == SessionType.MAIN_CONTROL) {
+                            "Main Control Agent"
+                        } else {
+                            userUtterance.take(42)
+                        }
                         chatDao.upsertSession(
                             ChatSessionEntity(
                                 id = activeSessionId,
-                                title = userUtterance.take(42),
+                                title = defaultTitle,
                                 createdAt = now,
-                                updatedAt = now
+                                updatedAt = now,
+                                sessionType = resolvedSessionType,
+                                modelTierName = settings.modelTier.name
                             )
                         )
                     } else {
-                        val newTitle = if (existingSession.title == "New Chat") userUtterance.take(42) else existingSession.title
+                        val newTitle = if (existingSession.sessionType == SessionType.REGULAR_CHAT &&
+                            existingSession.title == "New Chat"
+                        ) {
+                            userUtterance.take(42)
+                        } else {
+                            existingSession.title
+                        }
                         chatDao.updateSessionMeta(activeSessionId, newTitle, now)
                     }
                     chatDao.insertMessage(
@@ -666,7 +686,8 @@ class VoiceCoordinator(
                     attachments = emptyList(),
                     settings = settings,
                     voiceMode = true,
-                    sessionId = activeSessionId
+                    sessionId = activeSessionId,
+                    sessionType = resolvedSessionType
                 ).collect { event ->
                     when (event) {
                         is AgentStreamEvent.ThoughtChunk -> {
@@ -720,6 +741,9 @@ class VoiceCoordinator(
                                         timestamp = System.currentTimeMillis()
                                     )
                                 )
+                                if (resolvedSessionType == SessionType.MAIN_CONTROL) {
+                                    backgroundMemoryEngine.notifyMainAgentTurnCompleted()
+                                }
                             }
                         }
                         is AgentStreamEvent.Error -> {

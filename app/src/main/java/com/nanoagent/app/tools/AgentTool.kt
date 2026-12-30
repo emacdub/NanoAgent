@@ -10,7 +10,8 @@ enum class ToolCategory {
     DEVICE,
     NOTES,
     MEMORY,
-    WEB
+    WEB,
+    AGENT_CONTROL
 }
 
 data class ToolExecutionResult(
@@ -54,13 +55,17 @@ fun Map<String, FunctionArgValue>.boolArg(key: String): Boolean? =
 
 class ToolRegistry(private val tools: List<AgentTool>) {
 
-    fun getEnabledTools(settings: AgentSettings): List<AgentTool> {
+    fun getEnabledTools(
+        settings: AgentSettings,
+        includeControlTools: Boolean = false
+    ): List<AgentTool> {
         return tools.filter { tool ->
             when (tool.category) {
                 ToolCategory.DEVICE -> settings.enableDeviceTools
                 ToolCategory.NOTES -> settings.enableNotesTools
                 ToolCategory.MEMORY -> settings.enableMemoryTools
                 ToolCategory.WEB -> settings.enableWebSearchTools && !settings.strictOfflineMode
+                ToolCategory.AGENT_CONTROL -> includeControlTools
             }
         }
     }
@@ -68,9 +73,10 @@ class ToolRegistry(private val tools: List<AgentTool>) {
     suspend fun execute(
         toolName: String,
         args: Map<String, FunctionArgValue>,
-        settings: AgentSettings
+        settings: AgentSettings,
+        includeControlTools: Boolean = false
     ): ToolExecutionResult = withContext(Dispatchers.IO) {
-        val enabled = getEnabledTools(settings)
+        val enabled = getEnabledTools(settings, includeControlTools)
         val tool = enabled.firstOrNull { it.name.equals(toolName, ignoreCase = true) }
             ?: return@withContext ToolExecutionResult(
                 payload = mapOf(

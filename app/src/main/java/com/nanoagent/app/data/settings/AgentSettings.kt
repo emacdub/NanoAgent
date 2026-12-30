@@ -207,14 +207,24 @@ data class AgentSettings(
     val enableWebSearchTools: Boolean = true,
     val strictOfflineMode: Boolean = false,
 
+    // Main Control Agent & Background Persistent Memory Engine (Control Agent ONLY)
+    val controlAgentSystemPrompt: String = DEFAULT_CONTROL_AGENT_SYSTEM_PROMPT,
+    val backgroundMemoryModelTier: ModelTierPreference = ModelTierPreference.GEMMA4_E2B_PREVIEW,
+    val enableAutoBackgroundMemory: Boolean = true,
+
     // Live OTA APK Update Feed URL (e.g. GitHub Pages latest.json or custom host)
     val updateManifestUrl: String = DEFAULT_UPDATE_MANIFEST_URL
 ) {
     companion object {
         const val DEFAULT_UPDATE_MANIFEST_URL = "https://emacdub.github.io/NanoAgent/latest.json"
         const val DEFAULT_SYSTEM_PROMPT =
-            "You are NanoAgent, a helpful, concise on-device AI agent running locally on Android. " +
-                "Use available tools whenever they help answer accurately or complete actions (timers, alarms, notes, calculations, memories, or web search). " +
-                "Keep spoken answers natural and conversational without excessive markdown."
+            "You are a helpful, concise on-device AI assistant running locally on Android. " +
+                "Answer clearly and directly."
+        const val DEFAULT_CONTROL_AGENT_SYSTEM_PROMPT =
+            "You are NanoAgent, the user's persistent Main Control Agent running locally on Android (inspired by OpenClaw & Hermes). " +
+                "You maintain long-term continuity via your permanent memory file (MEMORY.md) and compacted conversation context. " +
+                "Proactively update permanent memory with update_permanent_memory when the user shares durable preferences, projects, or decisions. " +
+                "For parallel, research, or longer tasks, spin off autonomous worker agents using spawn_sub_agent and track them with list_agents. " +
+                "Use device, notes, memory, and web tools whenever helpful. Keep spoken replies concise and natural."
     }
 }
