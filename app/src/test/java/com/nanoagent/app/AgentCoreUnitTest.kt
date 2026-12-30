@@ -40,6 +40,21 @@ class AgentCoreUnitTest {
     }
 
     @Test
+    fun sentenceChunker_fastFirstClauseSplitsEarlyOnClauseOnlyOnce() {
+        val chunker = SentenceChunker(minChunkChars = 18, fastFirstClause = true, firstClauseMinChars = 30)
+        val first = chunker.append("Sure, I can help you plan that trip to Vancouver, ")
+        assertEquals(1, first.size)
+        assertEquals("Sure, I can help you plan that trip to Vancouver,", first[0])
+
+        // Subsequent clauses wait for full sentence boundary for natural cadence
+        val secondPartial = chunker.append("with a budget around 1,500 dollars, and great food spots")
+        assertEquals(0, secondPartial.size)
+        val secondDone = chunker.append(" nearby.")
+        assertEquals(1, secondDone.size)
+        assertEquals("with a budget around 1,500 dollars, and great food spots nearby.", secondDone[0])
+    }
+
+    @Test
     fun toolRegistry_respectsSettingsAndExecutesCalculateTool() = runTest {
         val registry = ToolRegistry(listOf(CalculateTool()))
         val enabled = AgentSettings(enableDeviceTools = true)

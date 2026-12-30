@@ -12,78 +12,101 @@ import com.google.mlkit.genai.speechrecognition.speechRecognizerRequest
 import com.nanoagent.app.data.settings.AgentSettings
 import com.nanoagent.app.data.settings.SttEnginePreference
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
 /**
  * On-device ML Kit GenAI Speech Recognition engine with automatic Advanced -> Basic mode
- * fallback, live audio levels, partial transcription, and auto end-of-speech silence detection.
+ * fallback, cached client binding (eliminating per-turn IPC cold-starts), live audio levels,
+ * partial transcription, and auto end-of-speech silence detection.
  */
 class MlKitSttEngine : SttEngine {
 
-    private var activeRecognizer: SpeechRecognizer? = null
+    private val clientMutex = Mutex()
+    private var cachedRecognizer: SpeechRecognizer? = null
+    private var cachedLocaleTag: String? = null
+    private var cachedPreferredMode: Int? = null
+    private var cachedResolvedLabel: String? = null
+    private var cachedStatus: Int? = null
+
+    private fun preferredModeFor(settings: AgentSettings): Int {
+        return if (settings.sttEngine == SttEnginePreference.MLKIT_GENAI_BASIC) {
+            SpeechRecognizerOptions.Mode.MODE_BASIC
+        } else {
+            SpeechRecognizerOptions.Mode.MODE_ADVANCED
+        }
+    }
 
     override suspend fun checkCapabilities(settings: AgentSettings): SttCapabilities {
-        val locale = Locale.forLanguageTag(settings.voiceLocaleTag)
-        val modes = when (settings.sttEngine) {
-            SttEnginePreference.MLKIT_GENAI_ADVANCED -> listOf(
-                SpeechRecognizerOptions.Mode.MODE_ADVANCED to "ML Kit GenAI Speech (Advanced)",
-                SpeechRecognizerOptions.Mode.MODE_BASIC to "ML Kit Speech (Basic)"
-            )
-            else -> listOf(
-                SpeechRecognizerOptions.Mode.MODE_BASIC to "ML Kit Speech (Basic)"
-            )
-        }
+        val localeTag = settings.voiceLocaleTag
+        val preferredMode = preferredModeFor(settings)
 
-        for ((mode, label) in modes) {
-            val client = createClient(locale, mode)
-            val status = runCatching { client.checkStatus() }.getOrDefault(FeatureStatus.UNAVAILABLE)
-            runCatching { client.close() }
-            when (status) {
-                FeatureStatus.AVAILABLE -> return SttCapabilities(
+        // Fast-path: return cached capability without Binder IPC round-trip
+        clientMutex.withLock {
+            val status = cachedStatus
+            val label = cachedResolvedLabel
+            if (cachedRecognizer != null &&
+                cachedLocaleTag == localeTag &&
+                cachedPreferredMode == preferredMode &&
+                status != null &&
+                label != null &&
+                status != FeatureStatus.UNAVAILABLE
+            ) {
+                return SttCapabilities(
                     engineName = label,
                     isAvailable = true,
-                    detail = "On-device model ready"
-                )
-                FeatureStatus.DOWNLOADABLE, FeatureStatus.DOWNLOADING -> return SttCapabilities(
-                    engineName = label,
-                    isAvailable = true,
-                    isDownloadable = true,
-                    detail = "On-device speech model ready to download"
+                    isDownloadable = status == FeatureStatus.DOWNLOADABLE || status == FeatureStatus.DOWNLOADING,
+                    detail = if (status == FeatureStatus.AVAILABLE) "On-device model ready" else "On-device speech model ready to download"
                 )
             }
         }
-        return SttCapabilities(
-            engineName = "ML Kit Speech",
-            isAvailable = false,
-            detail = "Unavailable on this device; will use Android SpeechRecognizer fallback."
-        )
+
+        val resolved = getOrResolveClient(settings)
+        if (resolved == null) {
+            return SttCapabilities(
+                engineName = "ML Kit Speech",
+                isAvailable = false,
+                detail = "Unavailable on this device; will use Android SpeechRecognizer fallback."
+            )
+        }
+        val (_, label, status) = resolved
+        return when (status) {
+            FeatureStatus.AVAILABLE -> SttCapabilities(
+                engineName = label,
+                isAvailable = true,
+                detail = "On-device model ready"
+            )
+            FeatureStatus.DOWNLOADABLE, FeatureStatus.DOWNLOADING -> SttCapabilities(
+                engineName = label,
+                isAvailable = true,
+                isDownloadable = true,
+                detail = "On-device speech model ready to download"
+            )
+            else -> SttCapabilities(
+                engineName = "ML Kit Speech",
+                isAvailable = false,
+                detail = "Unavailable on this device; will use Android SpeechRecognizer fallback."
+            )
+        }
     }
 
     override fun listenOnce(
         settings: AgentSettings,
         preRollAudio: FloatArray?
     ): Flow<SttEvent> = channelFlow {
-        val locale = Locale.forLanguageTag(settings.voiceLocaleTag)
-        val preferredMode = if (settings.sttEngine == SttEnginePreference.MLKIT_GENAI_BASIC) {
-            SpeechRecognizerOptions.Mode.MODE_BASIC
-        } else {
-            SpeechRecognizerOptions.Mode.MODE_ADVANCED
-        }
-
-        val recognizer = resolveAvailableClient(locale, preferredMode)
-        if (recognizer == null) {
+        val resolved = getOrResolveClient(settings)
+        if (resolved == null) {
             send(SttEvent.Error("ML Kit Speech Recognition is unavailable on this device.", isRecoverable = false))
             return@channelFlow
         }
-        activeRecognizer = recognizer
+        val (recognizer, _, initialStatus) = resolved
 
-        val status = runCatching { recognizer.checkStatus() }.getOrDefault(FeatureStatus.UNAVAILABLE)
-        if (status == FeatureStatus.DOWNLOADABLE) {
+        if (initialStatus == FeatureStatus.DOWNLOADABLE) {
             send(SttEvent.DownloadProgress("Downloading local speech model..."))
             var downloadOk = false
             runCatching {
@@ -101,19 +124,22 @@ class MlKitSttEngine : SttEngine {
                 }
             }
             if (!downloadOk) {
-                closeClient(recognizer)
+                invalidateClient()
                 return@channelFlow
             }
-        } else if (status == FeatureStatus.UNAVAILABLE) {
+            clientMutex.withLock { cachedStatus = FeatureStatus.AVAILABLE }
+        } else if (initialStatus == FeatureStatus.UNAVAILABLE) {
             send(SttEvent.Error("Local speech model unavailable.", isRecoverable = false))
-            closeClient(recognizer)
+            invalidateClient()
             return@channelFlow
         }
 
         val finalizedSegments = mutableListOf<String>()
         var latestPartial = ""
+        var lastCombinedSnapshot = ""
         var emittedFinal = false
         var silenceJob: Job? = null
+        var hadFatalError = false
 
         fun combinedTranscript(): String {
             return (finalizedSegments + latestPartial)
@@ -130,10 +156,16 @@ class MlKitSttEngine : SttEngine {
         send(SttEvent.Ready)
 
         var recJob: Job? = null
-        fun armSilenceTimerSafe() {
+        fun armSilenceTimerIfChanged() {
+            val currentText = combinedTranscript()
+            // Don't reset the silence countdown on duplicate partial callbacks with identical text
+            if (currentText == lastCombinedSnapshot && silenceJob?.isActive == true) {
+                return
+            }
+            lastCombinedSnapshot = currentText
+
             silenceJob?.cancel()
             trySend(SttEvent.EndOfSpeechProgress(0f))
-            val currentText = combinedTranscript()
             val targetMs = EndOfPromptDetector.computeSilenceWindowMs(
                 baseSilenceMs = settings.autoEndOfSpeechMs,
                 currentTranscript = currentText,
@@ -144,10 +176,10 @@ class MlKitSttEngine : SttEngine {
                 while (true) {
                     val elapsed = System.currentTimeMillis() - startAt
                     if (elapsed >= targetMs) break
-                    if (elapsed > 220L) {
+                    if (elapsed > 180L) {
                         trySend(SttEvent.EndOfSpeechProgress((elapsed.toFloat() / targetMs.toFloat()).coerceIn(0f, 1f)))
                     }
-                    delay(65L)
+                    delay(50L)
                 }
                 val transcript = combinedTranscript()
                 trySend(SttEvent.EndOfSpeechProgress(0f))
@@ -170,10 +202,10 @@ class MlKitSttEngine : SttEngine {
                         }
                         is SpeechRecognizerResponse.PartialTextResponse -> {
                             val partial = response.text.trim()
-                            if (partial.isNotEmpty()) {
+                            if (partial.isNotEmpty() && partial != latestPartial) {
                                 latestPartial = partial
                                 send(SttEvent.PartialTranscript(combinedTranscript()))
-                                armSilenceTimerSafe()
+                                armSilenceTimerIfChanged()
                             }
                         }
                         is SpeechRecognizerResponse.FinalTextResponse -> {
@@ -182,7 +214,7 @@ class MlKitSttEngine : SttEngine {
                                 finalizedSegments += segment
                                 latestPartial = ""
                                 send(SttEvent.PartialTranscript(combinedTranscript()))
-                                armSilenceTimerSafe()
+                                armSilenceTimerIfChanged()
                             }
                         }
                         is SpeechRecognizerResponse.CompletedResponse -> {
@@ -199,6 +231,7 @@ class MlKitSttEngine : SttEngine {
                         }
                         is SpeechRecognizerResponse.ErrorResponse -> {
                             silenceJob?.cancel()
+                            hadFatalError = true
                             if (!emittedFinal) {
                                 send(SttEvent.Error(response.e.localizedMessage ?: "Speech recognition error", isRecoverable = true))
                             }
@@ -209,45 +242,92 @@ class MlKitSttEngine : SttEngine {
             recJob.join()
         } catch (e: Exception) {
             if (!emittedFinal) {
+                hadFatalError = true
                 send(SttEvent.Error(e.localizedMessage ?: "Speech recognition stopped", isRecoverable = true))
             }
         } finally {
             silenceJob?.cancel()
             recJob?.cancel()
             runCatching { recognizer.stopRecognition() }
-            closeClient(recognizer)
+            // Keep the ML Kit SpeechRecognizer client warm across turns; only rebuild on error
+            if (hadFatalError) {
+                invalidateClient()
+            }
         }
     }
 
     override suspend fun stop() {
-        runCatching { activeRecognizer?.stopRecognition() }
+        runCatching { cachedRecognizer?.stopRecognition() }
     }
 
     override fun close() {
-        runCatching { activeRecognizer?.close() }
-        activeRecognizer = null
+        runCatching { cachedRecognizer?.close() }
+        cachedRecognizer = null
+        cachedLocaleTag = null
+        cachedPreferredMode = null
+        cachedResolvedLabel = null
+        cachedStatus = null
     }
 
-    private suspend fun resolveAvailableClient(
-        locale: Locale,
-        preferredMode: Int
-    ): SpeechRecognizer? {
-        val primary = createClient(locale, preferredMode)
-        val primaryStatus = runCatching { primary.checkStatus() }.getOrDefault(FeatureStatus.UNAVAILABLE)
-        if (primaryStatus != FeatureStatus.UNAVAILABLE) {
-            return primary
-        }
-        runCatching { primary.close() }
+    private suspend fun invalidateClient() = clientMutex.withLock {
+        runCatching { cachedRecognizer?.close() }
+        cachedRecognizer = null
+        cachedLocaleTag = null
+        cachedPreferredMode = null
+        cachedResolvedLabel = null
+        cachedStatus = null
+    }
 
-        if (preferredMode == SpeechRecognizerOptions.Mode.MODE_ADVANCED) {
-            val fallback = createClient(locale, SpeechRecognizerOptions.Mode.MODE_BASIC)
-            val fallbackStatus = runCatching { fallback.checkStatus() }.getOrDefault(FeatureStatus.UNAVAILABLE)
-            if (fallbackStatus != FeatureStatus.UNAVAILABLE) {
-                return fallback
-            }
-            runCatching { fallback.close() }
+    private suspend fun getOrResolveClient(
+        settings: AgentSettings
+    ): Triple<SpeechRecognizer, String, Int>? = clientMutex.withLock {
+        val localeTag = settings.voiceLocaleTag
+        val preferredMode = preferredModeFor(settings)
+        val existing = cachedRecognizer
+        val existingLabel = cachedResolvedLabel
+        val existingStatus = cachedStatus
+
+        if (existing != null &&
+            cachedLocaleTag == localeTag &&
+            cachedPreferredMode == preferredMode &&
+            existingLabel != null &&
+            existingStatus != null &&
+            existingStatus != FeatureStatus.UNAVAILABLE
+        ) {
+            return Triple(existing, existingLabel, existingStatus)
         }
-        return null
+
+        runCatching { cachedRecognizer?.close() }
+        cachedRecognizer = null
+        cachedLocaleTag = null
+        cachedPreferredMode = null
+        cachedResolvedLabel = null
+        cachedStatus = null
+
+        val locale = Locale.forLanguageTag(localeTag)
+        val modes = if (preferredMode == SpeechRecognizerOptions.Mode.MODE_ADVANCED) {
+            listOf(
+                SpeechRecognizerOptions.Mode.MODE_ADVANCED to "ML Kit GenAI Speech (Advanced)",
+                SpeechRecognizerOptions.Mode.MODE_BASIC to "ML Kit Speech (Basic)"
+            )
+        } else {
+            listOf(SpeechRecognizerOptions.Mode.MODE_BASIC to "ML Kit Speech (Basic)")
+        }
+
+        for ((mode, label) in modes) {
+            val client = createClient(locale, mode)
+            val status = runCatching { client.checkStatus() }.getOrDefault(FeatureStatus.UNAVAILABLE)
+            if (status != FeatureStatus.UNAVAILABLE) {
+                cachedRecognizer = client
+                cachedLocaleTag = localeTag
+                cachedPreferredMode = preferredMode
+                cachedResolvedLabel = label
+                cachedStatus = status
+                return Triple(client, label, status)
+            }
+            runCatching { client.close() }
+        }
+        null
     }
 
     private fun createClient(locale: Locale, mode: Int): SpeechRecognizer {
@@ -258,15 +338,7 @@ class MlKitSttEngine : SttEngine {
         return SpeechRecognition.getClient(options)
     }
 
-    private fun closeClient(recognizer: SpeechRecognizer) {
-        runCatching { recognizer.close() }
-        if (activeRecognizer === recognizer) {
-            activeRecognizer = null
-        }
-    }
-
     private fun normalizeAudioLevel(raw: Float): Float {
-        // ML Kit audioLevel may be normalized (0..1) or dB/RMS scaled; clamp safely into 0..1
         return when {
             raw <= 0f -> 0f
             raw <= 1f -> raw

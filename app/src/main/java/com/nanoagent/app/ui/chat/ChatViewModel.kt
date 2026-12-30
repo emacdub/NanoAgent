@@ -221,7 +221,8 @@ class ChatViewModel(private val container: AppContainer) : ViewModel() {
                 userText = trimmed,
                 attachments = attachments,
                 settings = currentSettings,
-                voiceMode = false
+                voiceMode = false,
+                sessionId = sessionId
             ).collect { event ->
                 when (event) {
                     is AgentStreamEvent.ThoughtChunk -> {

@@ -44,8 +44,6 @@ data class VoiceUiState(
     val loopState: VoiceLoopState = VoiceLoopState.IDLE,
     val isActive: Boolean = false,
     val isTtsEnabled: Boolean = true,
-    val audioLevel: Float = 0f,
-    val endOfSpeechProgress: Float = 0f, // 0f..1f live countdown ring while pausing
     val liveUserTranscript: String = "",
     val currentSpokenSentence: String = "",
     val highlightedWordRange: IntRange? = null,
@@ -60,10 +58,11 @@ data class VoiceUiState(
 
 /**
  * Coordinates the natural hands-free voice conversation loop across all local engines:
- * - ASR: ML Kit GenAI Speech, Sherpa-ONNX (Moonshine/Parakeet/Whisper/SenseVoice + Silero VAD), Platform offline
- * - LLM: Android AICore (Gemma 4 E4B / E2B / Nano 4) or LiteRT-LM (Gemma 4 E4B / E2B / Qwen 3 / Custom)
- * - TTS: ML Kit GenAI Neural TTS, Sherpa-ONNX (Kokoro / KittenTTS / Piper), Platform TTS (with audio focus + guaranteed fallback)
- * - Natural turn-taking: Smart auto end-of-prompt + neural pre-roll barge-in interruption!
+ * - Parallel session pre-warming (LLM + TTS + Silero VAD) while the user speaks
+ * - Cached STT & TTS engine resolution with zero per-sentence IPC/DataStore overhead
+ * - Non-blocking Room writes + persistent LiteRT-LM KV-cache + voice fast-path
+ * - Pipelined Sherpa-ONNX TTS lookahead synthesis + turn-scoped Barge-In monitoring
+ * - Dedicated high-frequency audioLevel/endOfSpeechProgress StateFlows to prevent UI recomposition storms
  */
 class VoiceCoordinator(
     private val context: Context,
@@ -85,26 +84,55 @@ class VoiceCoordinator(
     private val _state = MutableStateFlow(VoiceUiState())
     val state: StateFlow<VoiceUiState> = _state.asStateFlow()
 
+    // High-frequency animation flows isolated from VoiceUiState to prevent 30-60 Hz full-screen recomposition
+    private val _audioLevel = MutableStateFlow(0f)
+    val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
+    private val _endOfSpeechProgress = MutableStateFlow(0f)
+    val endOfSpeechProgress: StateFlow<Float> = _endOfSpeechProgress.asStateFlow()
+
+    @Volatile
+    private var cachedSettings: AgentSettings = AgentSettings()
+
+    private var cachedSttKey: String? = null
+    private var cachedSttEngine: SttEngine? = null
+    private var cachedSttLabel: String = "ML Kit GenAI Speech"
+
+    private var cachedTtsKey: String? = null
+    private var cachedTtsEngine: TtsEngine? = null
+    private var cachedTtsLabel: String = "ML Kit GenAI TTS"
+
     private var activeSessionId: String = ""
     private var listenJob: Job? = null
     private var turnJob: Job? = null
     private var speakJob: Job? = null
+    private var warmupJob: Job? = null
     private var sentenceChannel: Channel<String>? = null
     private var isMuted: Boolean = false
     private var activeFocusRequest: AudioFocusRequest? = null
+
+    init {
+        scope.launch {
+            settingsRepository.settings.collect { latest ->
+                cachedSettings = latest
+            }
+        }
+    }
 
     fun startHandsFreeSession(sessionId: String) {
         activeSessionId = sessionId
         isMuted = false
         scope.launch {
             val currentSettings = settingsRepository.getCurrent()
+            cachedSettings = currentSettings
+            _audioLevel.value = 0f
+            _endOfSpeechProgress.value = 0f
             _state.update {
                 it.copy(
                     isActive = true,
                     isTtsEnabled = currentSettings.enableVoiceTts,
                     loopState = VoiceLoopState.PREPARING,
                     errorMessage = null,
-                    endOfSpeechProgress = 0f,
                     liveUserTranscript = "",
                     currentSpokenSentence = "",
                     fullAgentResponse = "",
@@ -113,14 +141,28 @@ class VoiceCoordinator(
                     statusBanner = "Preparing local speech & model..."
                 )
             }
+
+            // Pre-warm LLM, TTS, and VAD concurrently while the microphone opens and user speaks!
+            warmupJob?.cancel()
+            warmupJob = scope.launch(Dispatchers.IO) {
+                launch { orchestrator.warmupForVoice(currentSettings) }
+                launch { warmupActiveTts(currentSettings) }
+                if (currentSettings.sttEngine.sherpaCatalogId != null) {
+                    launch { sherpaAsr.warmup(currentSettings) }
+                }
+            }
+
             startListeningCycle(preRollAudio = null)
         }
     }
 
     fun stopHandsFreeSession() {
         isMuted = false
+        warmupJob?.cancel()
         cancelAllActiveWork()
         abandonAudioFocus()
+        _audioLevel.value = 0f
+        _endOfSpeechProgress.value = 0f
         _state.update {
             VoiceUiState(
                 loopState = VoiceLoopState.IDLE,
@@ -133,23 +175,25 @@ class VoiceCoordinator(
 
     fun toggleVoiceTts() {
         scope.launch {
-            val current = settingsRepository.getCurrent()
+            val current = cachedSettings
             val nextEnabled = !current.enableVoiceTts
+            cachedSettings = current.copy(enableVoiceTts = nextEnabled)
             settingsRepository.update { it.copy(enableVoiceTts = nextEnabled) }
             _state.update {
                 it.copy(
                     isTtsEnabled = nextEnabled,
-                    activeTtsLabel = if (nextEnabled) it.activeTtsLabel else "TTS Muted"
+                    activeTtsLabel = if (nextEnabled) cachedTtsLabel else "TTS Muted"
                 )
             }
             if (!nextEnabled) {
-                // Stop active speech immediately when muted
                 bargeInMonitor.stop()
                 speakJob?.cancel()
                 mlKitTts.stop()
                 sherpaTts.stop()
                 platformTts.stop()
                 abandonAudioFocus()
+            } else {
+                scope.launch(Dispatchers.IO) { warmupActiveTts(cachedSettings) }
             }
         }
     }
@@ -159,6 +203,8 @@ class VoiceCoordinator(
         if (isMuted) {
             bargeInMonitor.stop()
             listenJob?.cancel()
+            _audioLevel.value = 0f
+            _endOfSpeechProgress.value = 0f
             scope.launch {
                 mlKitStt.stop()
                 sherpaAsr.stop()
@@ -167,8 +213,6 @@ class VoiceCoordinator(
             _state.update {
                 it.copy(
                     loopState = VoiceLoopState.MUTED,
-                    audioLevel = 0f,
-                    endOfSpeechProgress = 0f,
                     statusBanner = "Microphone muted"
                 )
             }
@@ -189,6 +233,7 @@ class VoiceCoordinator(
         speakJob?.cancel()
         sentenceChannel?.close()
         sentenceChannel = null
+        _endOfSpeechProgress.value = 0f
         scope.launch {
             mlKitTts.stop()
             sherpaTts.stop()
@@ -200,7 +245,6 @@ class VoiceCoordinator(
                     currentSpokenSentence = "",
                     highlightedWordRange = null,
                     activeToolStatus = null,
-                    endOfSpeechProgress = 0f,
                     statusBanner = "Interrupted — listening..."
                 )
             }
@@ -211,13 +255,21 @@ class VoiceCoordinator(
     fun speakOneShotFromChat(text: String) {
         scope.launch {
             val settings = settingsRepository.getCurrent()
+            cachedSettings = settings
             val cleaned = SentenceChunker.cleanForSpeech(text)
             if (cleaned.isBlank()) return@launch
             stopOneShotTts()
+            val engine = resolveTtsEngine(settings)
             speakJob = launch {
                 requestAudioFocus()
                 try {
-                    speakSingleSentence(cleaned, settings, startBargeInOnPlay = false)
+                    speakSentenceWithEngine(
+                        engine = engine,
+                        sentence = cleaned,
+                        settings = settings,
+                        preSynthesizedPcm = null,
+                        onAudioStarted = {}
+                    )
                 } finally {
                     abandonAudioFocus()
                 }
@@ -235,22 +287,33 @@ class VoiceCoordinator(
         }
     }
 
+    private suspend fun warmupActiveTts(settings: AgentSettings) {
+        if (!settings.enableVoiceTts) return
+        val engine = resolveTtsEngine(settings)
+        when (engine) {
+            sherpaTts -> sherpaTts.warmup(settings)
+            mlKitTts -> mlKitTts.warmup(settings)
+            else -> platformTts.warmup(settings)
+        }
+    }
+
     private fun startListeningCycle(preRollAudio: FloatArray?) {
         if (!_state.value.isActive || isMuted) return
         listenJob?.cancel()
         bargeInMonitor.stop()
 
         listenJob = scope.launch {
-            val settings = settingsRepository.getCurrent()
+            val settings = cachedSettings
             val sttEngine = resolveSttEngine(settings)
 
+            _audioLevel.value = 0f
+            _endOfSpeechProgress.value = 0f
             _state.update {
                 it.copy(
                     loopState = VoiceLoopState.LISTENING,
                     isTtsEnabled = settings.enableVoiceTts,
                     activeModelLabel = settings.modelTier.shortName,
                     liveUserTranscript = "",
-                    endOfSpeechProgress = 0f,
                     errorMessage = null,
                     statusBanner = if (preRollAudio != null) "Listening (interrupted)..." else "Listening... pause when finished"
                 )
@@ -258,6 +321,7 @@ class VoiceCoordinator(
 
             var capturedFinal: String? = null
             var shouldRetry = false
+            var finishingBannerShown = false
 
             sttEngine.listenOnce(settings, preRollAudio = preRollAudio).collect { event ->
                 when (event) {
@@ -268,14 +332,18 @@ class VoiceCoordinator(
                         _state.update { it.copy(statusBanner = event.statusText) }
                     }
                     is SttEvent.AudioLevel -> {
-                        _state.update { it.copy(audioLevel = event.level) }
+                        _audioLevel.value = event.level
                     }
                     is SttEvent.EndOfSpeechProgress -> {
-                        _state.update {
-                            it.copy(
-                                endOfSpeechProgress = event.progress,
-                                statusBanner = if (event.progress > 0.25f) "Finishing prompt..." else "Listening..."
-                            )
+                        _endOfSpeechProgress.value = event.progress
+                        val shouldShowFinishing = event.progress > 0.30f
+                        if (shouldShowFinishing != finishingBannerShown) {
+                            finishingBannerShown = shouldShowFinishing
+                            _state.update {
+                                it.copy(
+                                    statusBanner = if (shouldShowFinishing) "Finishing prompt..." else "Listening..."
+                                )
+                            }
                         }
                     }
                     is SttEvent.PartialTranscript -> {
@@ -288,22 +356,21 @@ class VoiceCoordinator(
                     }
                     is SttEvent.FinalTranscript -> {
                         capturedFinal = event.text
-                        _state.update {
-                            it.copy(
-                                liveUserTranscript = event.text,
-                                audioLevel = 0f,
-                                endOfSpeechProgress = 0f
-                            )
-                        }
+                        _audioLevel.value = 0f
+                        _endOfSpeechProgress.value = 0f
+                        _state.update { it.copy(liveUserTranscript = event.text) }
                     }
                     is SttEvent.Error -> {
                         if (event.isRecoverable) {
                             shouldRetry = true
                         } else {
+                            // Clear STT cache so next retry re-checks availability
+                            cachedSttKey = null
+                            cachedSttEngine = null
+                            _endOfSpeechProgress.value = 0f
                             _state.update {
                                 it.copy(
                                     loopState = VoiceLoopState.ERROR,
-                                    endOfSpeechProgress = 0f,
                                     errorMessage = event.message,
                                     statusBanner = event.message
                                 )
@@ -315,55 +382,110 @@ class VoiceCoordinator(
 
             val spokenText = capturedFinal?.trim().orEmpty()
             if (spokenText.isNotEmpty() && _state.value.isActive && !isMuted) {
-                // Brief handoff so Android audio HAL releases microphone cleanly before TTS speaker output
-                delay(180L)
-                runAgentAndSpeak(spokenText, settings)
+                // Invoke LLM immediately with ZERO artificial delay (mic is already released while LLM prefills!)
+                runAgentAndSpeak(spokenText, cachedSettings)
             } else if (shouldRetry && _state.value.isActive && !isMuted) {
-                delay(350L)
+                delay(220L)
                 startListeningCycle(preRollAudio = null)
             }
         }
     }
 
     private suspend fun resolveSttEngine(settings: AgentSettings): SttEngine {
-        return when {
+        val key = "${settings.sttEngine.name}|${settings.voiceLocaleTag}"
+        val cached = cachedSttEngine
+        if (cached != null && cachedSttKey == key) {
+            if (_state.value.activeSttLabel != cachedSttLabel) {
+                _state.update { it.copy(activeSttLabel = cachedSttLabel) }
+            }
+            return cached
+        }
+
+        val (engine, label) = when {
             settings.sttEngine.sherpaCatalogId != null -> {
                 val caps = sherpaAsr.checkCapabilities(settings)
                 if (caps.isAvailable) {
-                    _state.update { it.copy(activeSttLabel = caps.engineName) }
-                    sherpaAsr
+                    sherpaAsr to caps.engineName
                 } else {
                     fallbackSttEngine(settings)
                 }
             }
             settings.sttEngine == SttEnginePreference.PLATFORM_OFFLINE -> {
                 val platCaps = platformStt.checkCapabilities(settings)
-                _state.update { it.copy(activeSttLabel = platCaps.engineName) }
-                platformStt
+                platformStt to platCaps.engineName
             }
             else -> {
                 val mlCaps = mlKitStt.checkCapabilities(settings)
                 if (mlCaps.isAvailable) {
-                    _state.update { it.copy(activeSttLabel = mlCaps.engineName) }
-                    mlKitStt
+                    mlKitStt to mlCaps.engineName
                 } else {
                     val platCaps = platformStt.checkCapabilities(settings)
-                    _state.update { it.copy(activeSttLabel = platCaps.engineName) }
-                    platformStt
+                    platformStt to platCaps.engineName
                 }
             }
         }
+
+        cachedSttKey = key
+        cachedSttEngine = engine
+        cachedSttLabel = label
+        _state.update { it.copy(activeSttLabel = label) }
+        return engine
     }
 
-    private suspend fun fallbackSttEngine(settings: AgentSettings): SttEngine {
+    private suspend fun fallbackSttEngine(settings: AgentSettings): Pair<SttEngine, String> {
         val mlCaps = mlKitStt.checkCapabilities(settings)
         if (mlCaps.isAvailable) {
-            _state.update { it.copy(activeSttLabel = "${mlCaps.engineName} (fallback)") }
-            return mlKitStt
+            return mlKitStt to "${mlCaps.engineName} (fallback)"
         }
         val platCaps = platformStt.checkCapabilities(settings)
-        _state.update { it.copy(activeSttLabel = "${platCaps.engineName} (fallback)") }
-        return platformStt
+        return platformStt to "${platCaps.engineName} (fallback)"
+    }
+
+    private suspend fun resolveTtsEngine(settings: AgentSettings): TtsEngine {
+        val key = "${settings.ttsEngine.name}|${settings.voiceLocaleTag}|${settings.preferredTtsVoiceName}"
+        val cached = cachedTtsEngine
+        if (cached != null && cachedTtsKey == key) {
+            if (_state.value.activeTtsLabel != cachedTtsLabel) {
+                _state.update { it.copy(activeTtsLabel = cachedTtsLabel) }
+            }
+            return cached
+        }
+
+        val (engine, label) = when {
+            settings.ttsEngine.sherpaCatalogId != null -> {
+                val caps = sherpaTts.checkCapabilities(settings)
+                if (caps.isAvailable) {
+                    sherpaTts to caps.engineName
+                } else {
+                    fallbackTtsEngine(settings)
+                }
+            }
+            settings.ttsEngine == TtsEnginePreference.MLKIT_GENAI -> {
+                val caps = mlKitTts.checkCapabilities(settings)
+                if (caps.isAvailable) {
+                    mlKitTts to caps.engineName
+                } else {
+                    platformTts to "Android Platform TTS"
+                }
+            }
+            else -> {
+                platformTts to "Android Platform TTS"
+            }
+        }
+
+        cachedTtsKey = key
+        cachedTtsEngine = engine
+        cachedTtsLabel = label
+        _state.update { it.copy(activeTtsLabel = label) }
+        return engine
+    }
+
+    private suspend fun fallbackTtsEngine(settings: AgentSettings): Pair<TtsEngine, String> {
+        val mlCaps = mlKitTts.checkCapabilities(settings)
+        if (mlCaps.isAvailable) {
+            return mlKitTts to "${mlCaps.engineName} (fallback)"
+        }
+        return platformTts to "Android Platform TTS (fallback)"
     }
 
     private fun runAgentAndSpeak(userUtterance: String, settings: AgentSettings) {
@@ -374,6 +496,7 @@ class VoiceCoordinator(
         val channel = Channel<String>(Channel.UNLIMITED)
         sentenceChannel = channel
 
+        _endOfSpeechProgress.value = 0f
         _state.update {
             it.copy(
                 loopState = VoiceLoopState.THINKING,
@@ -382,7 +505,6 @@ class VoiceCoordinator(
                 fullAgentResponse = "",
                 currentSpokenSentence = "",
                 highlightedWordRange = null,
-                endOfSpeechProgress = 0f,
                 activeToolStatus = null,
                 statusBanner = "${settings.modelTier.shortName} thinking..."
             )
@@ -390,55 +512,116 @@ class VoiceCoordinator(
 
         // Launch streaming TTS consumer concurrently with LLM generation
         speakJob = scope.launch {
+            var bargeInArmedForTurn = false
+            val resolvedEngine = if (settings.enableVoiceTts) resolveTtsEngine(settings) else null
             if (settings.enableVoiceTts) {
                 requestAudioFocus()
             }
+
+            fun armBargeInOnce(currentSettings: AgentSettings) {
+                if (currentSettings.enableBargeIn && !bargeInArmedForTurn && _state.value.isActive) {
+                    bargeInArmedForTurn = true
+                    bargeInMonitor.start(
+                        scope = scope,
+                        sensitivity = currentSettings.bargeInSensitivity,
+                        useNeuralVad = currentSettings.useNeuralSileroVad,
+                        onAudioLevel = { lvl -> _audioLevel.value = lvl },
+                        onBargeInDetected = { preRoll -> interruptAndListen(preRollAudio = preRoll) }
+                    )
+                }
+            }
+
             try {
-                for (sentence in channel) {
-                    if (!_state.value.isActive) break
-                    val latestSettings = settingsRepository.getCurrent()
-                    if (!latestSettings.enableVoiceTts) {
-                        _state.update {
-                            it.copy(
-                                isTtsEnabled = false,
-                                currentSpokenSentence = sentence,
-                                activeTtsLabel = "TTS Muted"
-                            )
+                if (resolvedEngine === sherpaTts && settings.enableVoiceTts) {
+                    // Pipelined Sherpa-ONNX playback:
+                    // Sentence 1 streams immediately via generateWithCallback (lowest TTFA);
+                    // Sentences 2..N pre-synthesize concurrently in background so inter-sentence gaps = 0ms!
+                    val prefetchChannel = Channel<Pair<String, SynthesizedPcm?>>(capacity = 2)
+                    val producer = launch(Dispatchers.Default) {
+                        var isFirst = true
+                        try {
+                            for (sentence in channel) {
+                                if (!_state.value.isActive) break
+                                if (isFirst) {
+                                    isFirst = false
+                                    // Send first sentence with null PCM so consumer streams it immediately
+                                    prefetchChannel.send(sentence to null)
+                                } else {
+                                    val latest = cachedSettings
+                                    val pcm = if (latest.enableVoiceTts) {
+                                        sherpaTts.synthesizeToPcm(sentence, latest)
+                                    } else null
+                                    prefetchChannel.send(sentence to pcm)
+                                }
+                            }
+                        } finally {
+                            prefetchChannel.close()
                         }
-                        continue
                     }
 
-                    _state.update {
-                        it.copy(
-                            loopState = VoiceLoopState.SPEAKING,
-                            isTtsEnabled = true,
-                            currentSpokenSentence = sentence,
-                            highlightedWordRange = null,
-                            statusBanner = if (latestSettings.enableBargeIn) {
-                                "Speaking... (just talk or tap to interrupt)"
-                            } else {
-                                "Speaking... (tap orb to interrupt)"
+                    try {
+                        for ((sentence, pcm) in prefetchChannel) {
+                            if (!_state.value.isActive) break
+                            val latestSettings = cachedSettings
+                            if (!latestSettings.enableVoiceTts) {
+                                _state.update {
+                                    it.copy(
+                                        isTtsEnabled = false,
+                                        currentSpokenSentence = sentence,
+                                        activeTtsLabel = "TTS Muted"
+                                    )
+                                }
+                                continue
                             }
+                            updateSpeakingUi(sentence, latestSettings)
+                            speakSentenceWithEngine(
+                                engine = sherpaTts,
+                                sentence = sentence,
+                                settings = latestSettings,
+                                preSynthesizedPcm = pcm,
+                                onAudioStarted = { armBargeInOnce(latestSettings) }
+                            )
+                        }
+                    } finally {
+                        producer.cancel()
+                    }
+                } else {
+                    for (sentence in channel) {
+                        if (!_state.value.isActive) break
+                        val latestSettings = cachedSettings
+                        if (!latestSettings.enableVoiceTts) {
+                            _state.update {
+                                it.copy(
+                                    isTtsEnabled = false,
+                                    currentSpokenSentence = sentence,
+                                    activeTtsLabel = "TTS Muted"
+                                )
+                            }
+                            continue
+                        }
+                        val engine = resolvedEngine ?: resolveTtsEngine(latestSettings)
+                        updateSpeakingUi(sentence, latestSettings)
+                        speakSentenceWithEngine(
+                            engine = engine,
+                            sentence = sentence,
+                            settings = latestSettings,
+                            preSynthesizedPcm = null,
+                            onAudioStarted = { armBargeInOnce(latestSettings) }
                         )
                     }
-                    speakSingleSentence(
-                        sentence = sentence,
-                        settings = latestSettings,
-                        startBargeInOnPlay = latestSettings.enableBargeIn
-                    )
                 }
             } catch (_: CancellationException) {
                 // Interrupted by barge-in or user stop
             } finally {
                 bargeInMonitor.stop()
                 abandonAudioFocus()
-                _state.update { it.copy(highlightedWordRange = null, audioLevel = 0f) }
-                val latest = settingsRepository.getCurrent()
+                _audioLevel.value = 0f
+                _state.update { it.copy(highlightedWordRange = null) }
+                val latest = cachedSettings
                 if (_state.value.isActive && !isMuted && latest.autoRestartListening &&
                     _state.value.loopState != VoiceLoopState.ERROR
                 ) {
-                    // Brief pause when TTS is muted so the user can read the response before mic re-opens
-                    delay(if (latest.enableVoiceTts) 280L else 1800L)
+                    delay(if (latest.enableVoiceTts) 180L else 1500L)
                     startListeningCycle(preRollAudio = null)
                 }
             }
@@ -448,37 +631,42 @@ class VoiceCoordinator(
             var sentAnySentence = false
             try {
                 val now = System.currentTimeMillis()
-                val existingSession = chatDao.getSession(activeSessionId)
-                if (existingSession == null) {
-                    chatDao.upsertSession(
-                        ChatSessionEntity(
-                            id = activeSessionId,
-                            title = userUtterance.take(42),
-                            createdAt = now,
-                            updatedAt = now
+                // Read history first (fast local SQLite query), then persist session + user message
+                // concurrently on IO so disk writes NEVER delay LLM startup!
+                val historyBeforeTurn = chatDao.getMessages(activeSessionId)
+
+                launch(Dispatchers.IO) {
+                    val existingSession = chatDao.getSession(activeSessionId)
+                    if (existingSession == null) {
+                        chatDao.upsertSession(
+                            ChatSessionEntity(
+                                id = activeSessionId,
+                                title = userUtterance.take(42),
+                                createdAt = now,
+                                updatedAt = now
+                            )
+                        )
+                    } else {
+                        val newTitle = if (existingSession.title == "New Chat") userUtterance.take(42) else existingSession.title
+                        chatDao.updateSessionMeta(activeSessionId, newTitle, now)
+                    }
+                    chatDao.insertMessage(
+                        ChatMessageEntity(
+                            sessionId = activeSessionId,
+                            role = "user",
+                            content = userUtterance,
+                            timestamp = now
                         )
                     )
-                } else {
-                    val newTitle = if (existingSession.title == "New Chat") userUtterance.take(42) else existingSession.title
-                    chatDao.updateSessionMeta(activeSessionId, newTitle, now)
                 }
-
-                val historyBeforeTurn = chatDao.getMessages(activeSessionId)
-                chatDao.insertMessage(
-                    ChatMessageEntity(
-                        sessionId = activeSessionId,
-                        role = "user",
-                        content = userUtterance,
-                        timestamp = now
-                    )
-                )
 
                 orchestrator.runTurn(
                     historyMessages = historyBeforeTurn,
                     userText = userUtterance,
                     attachments = emptyList(),
                     settings = settings,
-                    voiceMode = true
+                    voiceMode = true,
+                    sessionId = activeSessionId
                 ).collect { event ->
                     when (event) {
                         is AgentStreamEvent.ThoughtChunk -> {
@@ -514,20 +702,23 @@ class VoiceCoordinator(
                                     channel.trySend(cleaned)
                                 }
                             }
-                            chatDao.insertMessage(
-                                ChatMessageEntity(
-                                    sessionId = activeSessionId,
-                                    role = "model",
-                                    content = event.finalText,
-                                    thoughtProcess = event.thoughtProcess,
-                                    toolTracesJson = json.encodeToString(event.toolTraces),
-                                    timestamp = System.currentTimeMillis()
-                                )
-                            )
                             _state.update {
                                 it.copy(
                                     fullAgentResponse = event.finalText,
                                     activeToolStatus = null
+                                )
+                            }
+                            // Persist model reply asynchronously without blocking channel close
+                            scope.launch(Dispatchers.IO) {
+                                chatDao.insertMessage(
+                                    ChatMessageEntity(
+                                        sessionId = activeSessionId,
+                                        role = "model",
+                                        content = event.finalText,
+                                        thoughtProcess = event.thoughtProcess,
+                                        toolTracesJson = json.encodeToString(event.toolTraces),
+                                        timestamp = System.currentTimeMillis()
+                                    )
                                 )
                             }
                         }
@@ -548,64 +739,48 @@ class VoiceCoordinator(
         }
     }
 
-    private suspend fun speakSingleSentence(
+    private fun updateSpeakingUi(sentence: String, settings: AgentSettings) {
+        _state.update {
+            it.copy(
+                loopState = VoiceLoopState.SPEAKING,
+                isTtsEnabled = true,
+                currentSpokenSentence = sentence,
+                highlightedWordRange = null,
+                statusBanner = if (settings.enableBargeIn) {
+                    "Speaking... (just talk or tap to interrupt)"
+                } else {
+                    "Speaking... (tap orb to interrupt)"
+                }
+            )
+        }
+    }
+
+    private suspend fun speakSentenceWithEngine(
+        engine: TtsEngine,
         sentence: String,
         settings: AgentSettings,
-        startBargeInOnPlay: Boolean
+        preSynthesizedPcm: SynthesizedPcm?,
+        onAudioStarted: () -> Unit
     ) {
-        val engine: TtsEngine = when {
-            settings.ttsEngine.sherpaCatalogId != null -> {
-                val caps = sherpaTts.checkCapabilities(settings)
-                if (caps.isAvailable) {
-                    _state.update { it.copy(activeTtsLabel = caps.engineName) }
-                    sherpaTts
-                } else {
-                    fallbackTtsEngine(settings)
-                }
-            }
-            settings.ttsEngine == TtsEnginePreference.MLKIT_GENAI -> {
-                val caps = mlKitTts.checkCapabilities(settings)
-                if (caps.isAvailable) {
-                    _state.update { it.copy(activeTtsLabel = caps.engineName) }
-                    mlKitTts
-                } else {
-                    _state.update { it.copy(activeTtsLabel = "Android Platform TTS") }
-                    platformTts
-                }
-            }
-            else -> {
-                _state.update { it.copy(activeTtsLabel = "Android Platform TTS") }
-                platformTts
-            }
-        }
-
         var fallbackNeeded = false
-        var bargeInArmed = false
 
-        fun armBargeInIfNeeded() {
-            if (startBargeInOnPlay && !bargeInArmed && _state.value.isActive) {
-                bargeInArmed = true
-                bargeInMonitor.start(
-                    scope = scope,
-                    sensitivity = settings.bargeInSensitivity,
-                    useNeuralVad = settings.useNeuralSileroVad,
-                    onAudioLevel = { lvl -> _state.update { it.copy(audioLevel = lvl) } },
-                    onBargeInDetected = { preRoll -> interruptAndListen(preRollAudio = preRoll) }
-                )
-            }
+        val flow = if (engine === sherpaTts && preSynthesizedPcm != null) {
+            sherpaTts.playPcm(preSynthesizedPcm, sentence)
+        } else {
+            engine.speak(sentence, settings)
         }
 
         val completedNormally = withTimeoutOrNull(30_000L) {
-            engine.speak(sentence, settings).collect { event ->
+            flow.collect { event ->
                 when (event) {
                     is TtsEvent.DownloadProgress -> {
                         _state.update { it.copy(statusBanner = event.statusText) }
                     }
                     is TtsEvent.Started -> {
-                        armBargeInIfNeeded()
+                        onAudioStarted()
                     }
                     is TtsEvent.WordRange -> {
-                        armBargeInIfNeeded()
+                        onAudioStarted()
                         _state.update { it.copy(highlightedWordRange = event.start until event.end) }
                     }
                     is TtsEvent.Error -> {
@@ -625,13 +800,15 @@ class VoiceCoordinator(
         }
 
         if (fallbackNeeded) {
+            cachedTtsKey = null
+            cachedTtsEngine = null
             _state.update { it.copy(activeTtsLabel = "Android Platform TTS (fallback)") }
             withTimeoutOrNull(30_000L) {
                 platformTts.speak(sentence, settings).collect { event ->
                     when (event) {
-                        is TtsEvent.Started -> armBargeInIfNeeded()
+                        is TtsEvent.Started -> onAudioStarted()
                         is TtsEvent.WordRange -> {
-                            armBargeInIfNeeded()
+                            onAudioStarted()
                             _state.update { it.copy(highlightedWordRange = event.start until event.end) }
                         }
                         else -> Unit
@@ -639,16 +816,6 @@ class VoiceCoordinator(
                 }
             }
         }
-    }
-
-    private suspend fun fallbackTtsEngine(settings: AgentSettings): TtsEngine {
-        val mlCaps = mlKitTts.checkCapabilities(settings)
-        if (mlCaps.isAvailable) {
-            _state.update { it.copy(activeTtsLabel = "${mlCaps.engineName} (fallback)") }
-            return mlKitTts
-        }
-        _state.update { it.copy(activeTtsLabel = "Android Platform TTS (fallback)") }
-        return platformTts
     }
 
     private fun requestAudioFocus() {
@@ -694,6 +861,7 @@ class VoiceCoordinator(
     }
 
     fun close() {
+        warmupJob?.cancel()
         cancelAllActiveWork()
         abandonAudioFocus()
         mlKitStt.close()

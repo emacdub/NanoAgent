@@ -26,6 +26,53 @@ class PlatformTtsEngine(private val context: Context) : TtsEngine {
     private val initMutex = Mutex()
     private var tts: TextToSpeech? = null
     private var initDeferred: CompletableDeferred<Boolean>? = null
+    private var appliedLocaleTag: String? = null
+    private var appliedVoiceName: String? = null
+    private var appliedRate: Float = Float.NaN
+    private var appliedPitch: Float = Float.NaN
+
+    suspend fun warmup(settings: AgentSettings) {
+        val engine = ensureInitialized() ?: return
+        applyConfigIfChanged(engine, settings)
+    }
+
+    private fun applyConfigIfChanged(engine: TextToSpeech, settings: AgentSettings) {
+        val localeTag = settings.voiceLocaleTag
+        if (appliedLocaleTag != localeTag) {
+            val locale = Locale.forLanguageTag(localeTag)
+            val langResult = engine.setLanguage(locale)
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.language = Locale.US
+            }
+            appliedLocaleTag = localeTag
+            appliedVoiceName = null
+        }
+
+        val rate = settings.ttsSpeechRate.coerceIn(0.5f, 2.0f)
+        if (appliedRate != rate) {
+            engine.setSpeechRate(rate)
+            appliedRate = rate
+        }
+
+        val pitch = settings.ttsPitch.coerceIn(0.5f, 1.8f)
+        if (appliedPitch != pitch) {
+            engine.setPitch(pitch)
+            appliedPitch = pitch
+        }
+
+        val preferredVoice = settings.preferredTtsVoiceName
+        if (appliedVoiceName != preferredVoice) {
+            runCatching {
+                val matchingVoice = engine.voices?.firstOrNull {
+                    it.name == preferredVoice && !it.isNetworkConnectionRequired
+                }
+                if (matchingVoice != null) {
+                    engine.voice = matchingVoice
+                }
+            }
+            appliedVoiceName = preferredVoice
+        }
+    }
 
     private suspend fun ensureInitialized(): TextToSpeech? = initMutex.withLock {
         val existing = tts
@@ -57,6 +104,10 @@ class PlatformTtsEngine(private val context: Context) : TtsEngine {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
         )
+        appliedLocaleTag = null
+        appliedVoiceName = null
+        appliedRate = Float.NaN
+        appliedPitch = Float.NaN
         tts = instance
         instance
     }
@@ -99,22 +150,7 @@ class PlatformTtsEngine(private val context: Context) : TtsEngine {
             return@channelFlow
         }
 
-        val locale = Locale.forLanguageTag(settings.voiceLocaleTag)
-        val langResult = engine.setLanguage(locale)
-        if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-            engine.language = Locale.US
-        }
-        engine.setSpeechRate(settings.ttsSpeechRate.coerceIn(0.5f, 2.0f))
-        engine.setPitch(settings.ttsPitch.coerceIn(0.5f, 1.8f))
-
-        runCatching {
-            val matchingVoice = engine.voices?.firstOrNull {
-                it.name == settings.preferredTtsVoiceName && !it.isNetworkConnectionRequired
-            }
-            if (matchingVoice != null) {
-                engine.voice = matchingVoice
-            }
-        }
+        applyConfigIfChanged(engine, settings)
 
         val utteranceId = UUID.randomUUID().toString()
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {

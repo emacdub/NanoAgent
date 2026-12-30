@@ -72,7 +72,7 @@ class BargeInMonitor(private val vadHelper: SileroVadHelper) {
             // Higher sensitivity lowers neural VAD probability threshold slightly
             val vadThreshold = (0.68f - clampedSens * 0.28f).coerceIn(0.35f, 0.72f)
             val vad = if (useNeuralVad) {
-                vadHelper.createVad(
+                vadHelper.acquireVad(
                     threshold = vadThreshold,
                     minSilenceDurationSec = 0.25f,
                     minSpeechDurationSec = 0.14f
@@ -163,7 +163,12 @@ class BargeInMonitor(private val vadHelper: SileroVadHelper) {
                 runCatching { aec?.release() }
                 runCatching { ns?.release() }
                 runCatching { record.release() }
-                runCatching { vad?.release() }
+                vadHelper.releaseVad(
+                    vad = vad,
+                    threshold = vadThreshold,
+                    minSilenceDurationSec = 0.25f,
+                    minSpeechDurationSec = 0.14f
+                )
             }
         }
     }

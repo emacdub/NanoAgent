@@ -78,7 +78,7 @@ class SettingsRepository(private val context: Context) {
             ttsSpeechRate = prefs[Keys.TTS_SPEECH_RATE] ?: 1.0f,
             ttsPitch = prefs[Keys.TTS_PITCH] ?: 1.0f,
             autoSpeakInChat = prefs[Keys.AUTO_SPEAK_IN_CHAT] ?: false,
-            autoEndOfSpeechMs = prefs[Keys.AUTO_END_OF_SPEECH_MS] ?: 1150L,
+            autoEndOfSpeechMs = prefs[Keys.AUTO_END_OF_SPEECH_MS] ?: 850L,
             smartTrailingPauseExtension = prefs[Keys.SMART_TRAILING_PAUSE] ?: true,
             useNeuralSileroVad = prefs[Keys.USE_NEURAL_SILERO_VAD] ?: true,
             enableBargeIn = prefs[Keys.ENABLE_BARGE_IN] ?: true,

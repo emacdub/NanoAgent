@@ -5,9 +5,12 @@ package com.nanoagent.app.ai
  * so local TTS starts speaking with minimal latency while Gemma 4 E4B is still generating.
  */
 class SentenceChunker(
-    private val minChunkChars: Int = 24
+    private val minChunkChars: Int = 24,
+    private val fastFirstClause: Boolean = false,
+    private val firstClauseMinChars: Int = 34
 ) {
     private val buffer = StringBuilder()
+    private var emittedAnyChunk = false
 
     fun append(token: String): List<String> {
         if (token.isEmpty()) return emptyList()
@@ -23,6 +26,7 @@ class SentenceChunker(
 
     fun reset() {
         buffer.clear()
+        emittedAnyChunk = false
     }
 
     private fun extractReadySentences(): List<String> {
@@ -34,6 +38,7 @@ class SentenceChunker(
             buffer.delete(0, splitIndex + 1)
             val cleaned = cleanForSpeech(raw)
             if (cleaned.isNotBlank()) {
+                emittedAnyChunk = true
                 ready += cleaned
             }
         }
@@ -53,6 +58,18 @@ class SentenceChunker(
                     if (c == '.' && prev != null && prev.isDigit() && next != null && next.isDigit()) {
                         continue
                     }
+                    return i
+                }
+            }
+            // For the very first spoken chunk in Voice Mode, allow an early clause split
+            // so TTS begins speaking immediately instead of waiting for a long sentence to end.
+            if (fastFirstClause && !emittedAnyChunk && i >= firstClauseMinChars &&
+                (c == ',' || c == ';' || c == ':' || c == '—')
+            ) {
+                val next = text.getOrNull(i + 1)
+                val prev = text.getOrNull(i - 1)
+                val isNumericSeparator = prev != null && prev.isDigit() && next != null && next.isDigit()
+                if (!isNumericSeparator && (next == null || next.isWhitespace())) {
                     return i
                 }
             }

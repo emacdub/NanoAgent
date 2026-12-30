@@ -87,6 +87,7 @@ class NanoAgentApp : Application() {
     override fun onTerminate() {
         super.onTerminate()
         container.voiceCoordinator.close()
+        container.sileroVadHelper.close()
         container.modelManager.close()
         container.liteRtModelManager.close()
     }

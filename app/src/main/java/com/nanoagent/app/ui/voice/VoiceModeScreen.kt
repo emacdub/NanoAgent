@@ -118,29 +118,6 @@ fun VoiceModeScreen(
         label = "orbColor"
     )
 
-    val animatedAmplitude by animateFloatAsState(
-        targetValue = voiceState.audioLevel.coerceIn(0f, 1f),
-        animationSpec = tween(100),
-        label = "amplitude"
-    )
-
-    val animatedEndProgress by animateFloatAsState(
-        targetValue = voiceState.endOfSpeechProgress.coerceIn(0f, 1f),
-        animationSpec = tween(90),
-        label = "endOfSpeechArc"
-    )
-
-    val infiniteTransition = rememberInfiniteTransition(label = "breathing")
-    val breathScale by infiniteTransition.animateFloat(
-        initialValue = 0.94f,
-        targetValue = 1.07f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "breathScale"
-    )
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -216,84 +193,24 @@ fun VoiceModeScreen(
 
             Spacer(Modifier.weight(0.45f))
 
-            // Reactive animated Orb with End-of-Prompt lock-in arc (tap to interrupt)
-            Box(
-                modifier = Modifier
-                    .size(250.dp)
-                    .clip(CircleShape)
-                    .clickable {
-                        when (voiceState.loopState) {
-                            VoiceLoopState.SPEAKING,
-                            VoiceLoopState.THINKING,
-                            VoiceLoopState.ERROR -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                voiceCoordinator.interruptAndListen()
-                            }
-                            VoiceLoopState.MUTED -> voiceCoordinator.toggleMute()
-                            else -> Unit
+            // Isolated animated orb: collects 30-60 Hz audioLevel/endOfSpeechProgress without recomposing the rest of the screen
+            ReactiveVoiceOrb(
+                voiceCoordinator = voiceCoordinator,
+                loopState = voiceState.loopState,
+                orbColor = orbColor,
+                onTapOrb = {
+                    when (voiceState.loopState) {
+                        VoiceLoopState.SPEAKING,
+                        VoiceLoopState.THINKING,
+                        VoiceLoopState.ERROR -> {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            voiceCoordinator.interruptAndListen()
                         }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val baseRadius = size.minDimension * 0.27f
-                    val dynamicBoost = animatedAmplitude * (size.minDimension * 0.16f)
-                    val outerRadius = (baseRadius + dynamicBoost) * breathScale * 1.45f
-                    val midRadius = (baseRadius + dynamicBoost * 0.7f) * breathScale * 1.18f
-                    val coreRadius = baseRadius + dynamicBoost * 0.35f
-
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(orbColor.copy(alpha = 0.28f), Color.Transparent),
-                            radius = outerRadius
-                        ),
-                        radius = outerRadius
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(orbColor.copy(alpha = 0.5f), orbColor.copy(alpha = 0.08f)),
-                            radius = midRadius
-                        ),
-                        radius = midRadius
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(Color.White.copy(alpha = 0.92f), orbColor),
-                            radius = coreRadius
-                        ),
-                        radius = coreRadius
-                    )
-
-                    // Smooth auto end-of-prompt countdown ring while user pauses
-                    if (animatedEndProgress > 0.02f) {
-                        val ringDiameter = size.minDimension * 0.76f
-                        val topLeft = Offset(
-                            (size.width - ringDiameter) / 2f,
-                            (size.height - ringDiameter) / 2f
-                        )
-                        drawArc(
-                            color = Color.White.copy(alpha = 0.85f),
-                            startAngle = -90f,
-                            sweepAngle = 360f * animatedEndProgress,
-                            useCenter = false,
-                            topLeft = topLeft,
-                            size = Size(ringDiameter, ringDiameter),
-                            style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
-                        )
+                        VoiceLoopState.MUTED -> voiceCoordinator.toggleMute()
+                        else -> Unit
                     }
                 }
-
-                Icon(
-                    imageVector = when (voiceState.loopState) {
-                        VoiceLoopState.MUTED -> Icons.Default.MicOff
-                        VoiceLoopState.SPEAKING -> Icons.Default.GraphicEq
-                        else -> Icons.Default.Mic
-                    },
-                    contentDescription = null,
-                    tint = ObsidianBg,
-                    modifier = Modifier.size(38.dp)
-                )
-            }
+            )
 
             Spacer(Modifier.height(14.dp))
 
@@ -462,3 +379,105 @@ fun VoiceModeScreen(
         }
     }
 }
+
+@Composable
+private fun ReactiveVoiceOrb(
+    voiceCoordinator: VoiceCoordinator,
+    loopState: VoiceLoopState,
+    orbColor: Color,
+    onTapOrb: () -> Unit
+) {
+    val audioLevel by voiceCoordinator.audioLevel.collectAsStateWithLifecycle()
+    val endOfSpeechProgress by voiceCoordinator.endOfSpeechProgress.collectAsStateWithLifecycle()
+
+    val animatedAmplitude by animateFloatAsState(
+        targetValue = audioLevel.coerceIn(0f, 1f),
+        animationSpec = tween(100),
+        label = "amplitude"
+    )
+
+    val animatedEndProgress by animateFloatAsState(
+        targetValue = endOfSpeechProgress.coerceIn(0f, 1f),
+        animationSpec = tween(90),
+        label = "endOfSpeechArc"
+    )
+
+    val infiniteTransition = rememberInfiniteTransition(label = "breathing")
+    val breathScale by infiniteTransition.animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.07f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "breathScale"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(250.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onTapOrb),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val baseRadius = size.minDimension * 0.27f
+            val dynamicBoost = animatedAmplitude * (size.minDimension * 0.16f)
+            val outerRadius = (baseRadius + dynamicBoost) * breathScale * 1.45f
+            val midRadius = (baseRadius + dynamicBoost * 0.7f) * breathScale * 1.18f
+            val coreRadius = baseRadius + dynamicBoost * 0.35f
+
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(orbColor.copy(alpha = 0.28f), Color.Transparent),
+                    radius = outerRadius
+                ),
+                radius = outerRadius
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(orbColor.copy(alpha = 0.5f), orbColor.copy(alpha = 0.08f)),
+                    radius = midRadius
+                ),
+                radius = midRadius
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.92f), orbColor),
+                    radius = coreRadius
+                ),
+                radius = coreRadius
+            )
+
+            // Smooth auto end-of-prompt countdown ring while user pauses
+            if (animatedEndProgress > 0.02f) {
+                val ringDiameter = size.minDimension * 0.76f
+                val topLeft = Offset(
+                    (size.width - ringDiameter) / 2f,
+                    (size.height - ringDiameter) / 2f
+                )
+                drawArc(
+                    color = Color.White.copy(alpha = 0.85f),
+                    startAngle = -90f,
+                    sweepAngle = 360f * animatedEndProgress,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = Size(ringDiameter, ringDiameter),
+                    style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
+        }
+
+        Icon(
+            imageVector = when (loopState) {
+                VoiceLoopState.MUTED -> Icons.Default.MicOff
+                VoiceLoopState.SPEAKING -> Icons.Default.GraphicEq
+                else -> Icons.Default.Mic
+            },
+            contentDescription = null,
+            tint = ObsidianBg,
+            modifier = Modifier.size(38.dp)
+        )
+    }
+}
+

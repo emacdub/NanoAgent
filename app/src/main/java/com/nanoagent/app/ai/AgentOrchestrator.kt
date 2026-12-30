@@ -19,7 +19,6 @@ import com.nanoagent.app.data.db.MemoryDao
 import com.nanoagent.app.data.db.ToolTrace
 import com.nanoagent.app.data.settings.AgentSettings
 import com.nanoagent.app.tools.ToolRegistry
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.serialization.json.Json
@@ -58,13 +57,31 @@ class AgentOrchestrator(
         liteRtModelManager.cancelActiveGeneration()
     }
 
+    /**
+     * Pre-warms the active on-device LLM (AICore or LiteRT-LM) when entering Voice Mode
+     * so weights are hot in NPU/RAM before the user finishes their first sentence.
+     */
+    suspend fun warmupForVoice(settings: AgentSettings) {
+        if (settings.modelTier.runtime == com.nanoagent.app.data.settings.LlmRuntimeBackend.LITERT_LM) {
+            runCatching { liteRtModelManager.checkAndPrepare(settings) }
+        } else {
+            runCatching {
+                val model = modelManager.ensureInitialized(settings.modelTier)
+                if (model != null) {
+                    modelManager.warmup()
+                }
+            }
+        }
+    }
+
     @OptIn(ExperimentalGenAiApi::class)
     fun runTurn(
         historyMessages: List<ChatMessageEntity>,
         userText: String,
         attachments: List<AttachmentRef>,
         settings: AgentSettings,
-        voiceMode: Boolean = false
+        voiceMode: Boolean = false,
+        sessionId: String = ""
     ): Flow<AgentStreamEvent> = channelFlow {
         if (settings.modelTier.runtime == com.nanoagent.app.data.settings.LlmRuntimeBackend.LITERT_LM) {
             val systemText = buildSystemPromptText(settings, voiceMode)
@@ -74,7 +91,9 @@ class AgentOrchestrator(
                 userText = userText,
                 attachments = attachments,
                 settings = settings,
-                toolRegistry = toolRegistry
+                toolRegistry = toolRegistry,
+                voiceMode = voiceMode,
+                sessionId = sessionId
             ).collect { event -> send(event) }
             return@channelFlow
         }
@@ -95,14 +114,29 @@ class AgentOrchestrator(
         val useTools = declarations.isNotEmpty() && modelManager.status.value.supportsFunctionCalling
 
         val systemInstruction = SystemInstruction(buildSystemPromptText(settings, voiceMode))
-        val conversationContents = buildConversationHistory(historyMessages, userText, attachments)
+        val conversationContents = buildConversationHistory(
+            historyMessages = historyMessages,
+            currentUserText = userText,
+            currentAttachments = attachments,
+            maxHistoryMessages = if (voiceMode) 6 else 12
+        )
         val toolTraces = mutableListOf<ToolTrace>()
         val thoughtBuilder = StringBuilder()
         val finalTextBuilder = StringBuilder()
-        val sentenceChunker = SentenceChunker()
+        val sentenceChunker = SentenceChunker(
+            minChunkChars = if (voiceMode) 18 else 24,
+            fastFirstClause = voiceMode
+        )
 
         var turnCount = 0
-        val maxTurns = settings.maxAgentTurns.coerceIn(1, 12)
+        val maxTurns = settings.maxAgentTurns.coerceIn(1, if (voiceMode) 4 else 12)
+        // Skip chain-of-thought reasoning in live voice mode to eliminate 2-6s silent pre-speech delay
+        val effectiveThinking = if (voiceMode) false else settings.enableThinking
+        val effectiveMaxTokens = if (voiceMode) {
+            settings.maxOutputTokens.coerceIn(96, 280)
+        } else {
+            settings.maxOutputTokens
+        }
 
         try {
             while (turnCount < maxTurns) {
@@ -113,8 +147,8 @@ class AgentOrchestrator(
                     this.systemInstruction = systemInstruction
                     this.temperature = settings.temperature
                     this.topK = settings.topK
-                    this.maxOutputTokens = settings.maxOutputTokens
-                    this.enableThinking = settings.enableThinking
+                    this.maxOutputTokens = effectiveMaxTokens
+                    this.enableThinking = effectiveThinking
                     if (useTools) {
                         setTools(declarations)
                     }
@@ -240,8 +274,9 @@ class AgentOrchestrator(
         voiceMode: Boolean
     ): String {
         val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy h:mm a z"))
+        val maxMemories = if (voiceMode) 6 else 12
         val memories = if (settings.enableMemoryTools) {
-            memoryDao.getAllMemories().take(12)
+            memoryDao.getAllMemories().take(maxMemories)
         } else {
             emptyList()
         }
@@ -250,7 +285,7 @@ class AgentOrchestrator(
         sb.append(settings.systemPrompt.trim())
         sb.append("\nCurrent local time: ").append(now).append('.')
         if (voiceMode) {
-            sb.append("\nYou are in live hands-free voice conversation mode. Keep answers concise (1-3 spoken sentences), direct, and easy to listen to without markdown tables or bullet clutter.")
+            sb.append("\nLive voice mode: answer immediately in 1-2 short, natural spoken sentences without markdown or preamble.")
         }
         if (memories.isNotEmpty()) {
             sb.append("\nKnown user memories:")
@@ -264,11 +299,12 @@ class AgentOrchestrator(
     private suspend fun buildConversationHistory(
         historyMessages: List<ChatMessageEntity>,
         currentUserText: String,
-        currentAttachments: List<AttachmentRef>
+        currentAttachments: List<AttachmentRef>,
+        maxHistoryMessages: Int = 12
     ): MutableList<Content> {
         val result = mutableListOf<Content>()
-        // Keep recent turns to stay comfortably within AICore's context window
-        val recentHistory = historyMessages.takeLast(12)
+        // Keep recent turns to stay fast on prompt prefill and comfortably within AICore's context window
+        val recentHistory = historyMessages.takeLast(maxHistoryMessages)
         for (msg in recentHistory) {
             val role = if (msg.role == "user") Content.Role.USER else Content.Role.MODEL
             val text = buildTextWithAttachmentContext(msg.content, parseAttachments(msg.attachmentsJson))

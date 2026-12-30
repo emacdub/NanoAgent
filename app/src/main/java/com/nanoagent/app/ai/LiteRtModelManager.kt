@@ -68,11 +68,32 @@ class LiteRtModelManager(
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
+    private data class ConversationCacheKey(
+        val sessionId: String,
+        val voiceMode: Boolean,
+        val modelPath: String?,
+        val backend: LiteRtHardwareBackend?,
+        val enableThinking: Boolean,
+        val toolsSignature: String,
+        val temperature: Float,
+        val topK: Int,
+        val maxOutputTokens: Int
+    )
+
     private var engine: Engine? = null
     private var loadedModelPath: String? = null
     private var loadedBackend: LiteRtHardwareBackend? = null
+    private var cachedConversation: Conversation? = null
+    private var cachedConversationKey: ConversationCacheKey? = null
+    private var cachedHistoryCount: Int = -1
     @Volatile
     private var activeConversation: Conversation? = null
+    @Volatile
+    private var activeTurnSettings: AgentSettings? = null
+    @Volatile
+    private var activeToolStarted: ((String, String) -> Unit)? = null
+    @Volatile
+    private var activeToolFinished: ((ToolTrace) -> Unit)? = null
 
     private val _status = MutableStateFlow(AiCoreStatus())
     val status: StateFlow<AiCoreStatus> = _status.asStateFlow()
@@ -202,7 +223,9 @@ class LiteRtModelManager(
         userText: String,
         attachments: List<AttachmentRef>,
         settings: AgentSettings,
-        toolRegistry: ToolRegistry
+        toolRegistry: ToolRegistry,
+        voiceMode: Boolean = false,
+        sessionId: String = ""
     ): Flow<AgentStreamEvent> = channelFlow {
         val ready = checkAndPrepare(settings)
         if (!ready) {
@@ -221,50 +244,97 @@ class LiteRtModelManager(
                 val toolTraces = mutableListOf<ToolTrace>()
                 val thoughtBuilder = StringBuilder()
                 val finalTextBuilder = StringBuilder()
-                val sentenceChunker = SentenceChunker()
-
-                val wrappedTools = enabledTools.map { agentTool ->
-                    tool(
-                        BridgedOpenApiTool(
-                            agentTool = agentTool,
-                            toolRegistry = toolRegistry,
-                            settings = settings,
-                            json = json,
-                            onStarted = { name, argsSummary ->
-                                trySend(AgentStreamEvent.ToolStarted(name, argsSummary))
-                            },
-                            onFinished = { trace ->
-                                toolTraces += trace
-                                trySend(AgentStreamEvent.ToolFinished(trace))
-                            }
-                        )
-                    )
-                }
-
-                val initialMessages = historyMessages.takeLast(10).mapNotNull { msg ->
-                    val text = msg.content.trim()
-                    if (text.isEmpty()) null
-                    else if (msg.role == "user") Message.user(text) else Message.model(text)
-                }
-
-                val conversationConfig = ConversationConfig(
-                    systemInstruction = Contents.of(systemPromptText),
-                    initialMessages = initialMessages,
-                    tools = wrappedTools,
-                    samplerConfig = SamplerConfig(
-                        topK = settings.topK.coerceIn(1, 100),
-                        topP = 0.95,
-                        temperature = settings.temperature.toDouble().coerceIn(0.0, 1.5)
-                    ),
-                    thinkingConfig = ThinkingConfig(
-                        enableThinking = settings.enableThinking,
-                        thinkingTokenBudget = if (settings.enableThinking) 512 else 0
-                    ),
-                    maxOutputToken = settings.maxOutputTokens.coerceIn(128, 4096)
+                val sentenceChunker = SentenceChunker(
+                    minChunkChars = if (voiceMode) 18 else 24,
+                    fastFirstClause = voiceMode
                 )
 
-                val conversation = currentEngine.createConversation(conversationConfig)
+                val effectiveThinking = if (voiceMode) false else settings.enableThinking
+                val effectiveMaxTokens = if (voiceMode) {
+                    settings.maxOutputTokens.coerceIn(96, 280)
+                } else {
+                    settings.maxOutputTokens.coerceIn(128, 4096)
+                }
+                val toolsSignature = enabledTools.joinToString(",") { it.name }
+
+                val desiredKey = ConversationCacheKey(
+                    sessionId = sessionId,
+                    voiceMode = voiceMode,
+                    modelPath = loadedModelPath,
+                    backend = loadedBackend,
+                    enableThinking = effectiveThinking,
+                    toolsSignature = toolsSignature,
+                    temperature = settings.temperature,
+                    topK = settings.topK,
+                    maxOutputTokens = effectiveMaxTokens
+                )
+
+                // Reuse existing LiteRT-LM Conversation KV-cache on sequential turns in the same session!
+                val canReuseConversation = sessionId.isNotBlank() &&
+                    cachedConversation != null &&
+                    cachedConversationKey == desiredKey &&
+                    historyMessages.size == cachedHistoryCount
+
+                activeTurnSettings = settings
+                activeToolStarted = { name, argsSummary ->
+                    trySend(AgentStreamEvent.ToolStarted(name, argsSummary))
+                }
+                activeToolFinished = { trace ->
+                    toolTraces += trace
+                    trySend(AgentStreamEvent.ToolFinished(trace))
+                }
+
+                val conversation = if (canReuseConversation) {
+                    cachedConversation!!
+                } else {
+                    closeCachedConversationLocked()
+                    val wrappedTools = enabledTools.map { agentTool ->
+                        tool(
+                            BridgedOpenApiTool(
+                                agentTool = agentTool,
+                                toolRegistry = toolRegistry,
+                                settingsProvider = { activeTurnSettings ?: settings },
+                                json = json,
+                                onStarted = { name, argsSummary ->
+                                    activeToolStarted?.invoke(name, argsSummary)
+                                },
+                                onFinished = { trace ->
+                                    activeToolFinished?.invoke(trace)
+                                }
+                            )
+                        )
+                    }
+
+                    val maxHistory = if (voiceMode) 6 else 10
+                    val initialMessages = historyMessages.takeLast(maxHistory).mapNotNull { msg ->
+                        val text = msg.content.trim()
+                        if (text.isEmpty()) null
+                        else if (msg.role == "user") Message.user(text) else Message.model(text)
+                    }
+
+                    val conversationConfig = ConversationConfig(
+                        systemInstruction = Contents.of(systemPromptText),
+                        initialMessages = initialMessages,
+                        tools = wrappedTools,
+                        samplerConfig = SamplerConfig(
+                            topK = settings.topK.coerceIn(1, 100),
+                            topP = 0.95,
+                            temperature = settings.temperature.toDouble().coerceIn(0.0, 1.5)
+                        ),
+                        thinkingConfig = ThinkingConfig(
+                            enableThinking = effectiveThinking,
+                            thinkingTokenBudget = if (effectiveThinking) 512 else 0
+                        ),
+                        maxOutputToken = effectiveMaxTokens
+                    )
+                    currentEngine.createConversation(conversationConfig).also {
+                        cachedConversation = it
+                        cachedConversationKey = desiredKey
+                    }
+                }
+
                 activeConversation = conversation
+                var completedCleanly = false
                 try {
                     val contentParts = mutableListOf<Content>()
                     for (att in attachments) {
@@ -317,6 +387,8 @@ class LiteRtModelManager(
                         send(AgentStreamEvent.SentenceReady(lastSentence))
                     }
 
+                    completedCleanly = true
+                    cachedHistoryCount = historyMessages.size + 2
                     send(
                         AgentStreamEvent.Completed(
                             finalText = finalTextBuilder.toString().trim().ifEmpty {
@@ -328,12 +400,19 @@ class LiteRtModelManager(
                     )
                 } catch (e: CancellationException) {
                     runCatching { conversation.cancelProcess() }
+                    closeCachedConversationLocked()
                     throw e
                 } catch (e: Exception) {
+                    closeCachedConversationLocked()
                     send(AgentStreamEvent.Error(e.localizedMessage ?: "LiteRT-LM generation failed"))
                 } finally {
                     activeConversation = null
-                    runCatching { conversation.close() }
+                    activeToolStarted = null
+                    activeToolFinished = null
+                    activeTurnSettings = null
+                    if (!completedCleanly || sessionId.isBlank()) {
+                        closeCachedConversationLocked()
+                    }
                 }
             }
         }
@@ -346,14 +425,22 @@ class LiteRtModelManager(
     fun close() {
         executor.execute {
             runCatching { activeConversation?.cancelProcess() }
-            runCatching { activeConversation?.close() }
+            closeCachedConversationLocked()
             activeConversation = null
             releaseEngineLocked()
         }
         executor.shutdown()
     }
 
+    private fun closeCachedConversationLocked() {
+        runCatching { cachedConversation?.close() }
+        cachedConversation = null
+        cachedConversationKey = null
+        cachedHistoryCount = -1
+    }
+
     private fun releaseEngineLocked() {
+        closeCachedConversationLocked()
         val current = engine ?: return
         engine = null
         loadedModelPath = null
@@ -364,7 +451,7 @@ class LiteRtModelManager(
     private class BridgedOpenApiTool(
         private val agentTool: AgentTool,
         private val toolRegistry: ToolRegistry,
-        private val settings: AgentSettings,
+        private val settingsProvider: () -> AgentSettings,
         private val json: Json,
         private val onStarted: (String, String) -> Unit,
         private val onFinished: (ToolTrace) -> Unit
@@ -397,7 +484,7 @@ class LiteRtModelManager(
             onStarted(agentTool.name, argsSummary)
 
             val result = runBlocking {
-                toolRegistry.execute(agentTool.name, argMap, settings)
+                toolRegistry.execute(agentTool.name, argMap, settingsProvider())
             }
             onFinished(
                 ToolTrace(

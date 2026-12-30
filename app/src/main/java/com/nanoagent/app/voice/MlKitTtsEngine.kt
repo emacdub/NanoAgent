@@ -13,42 +13,79 @@ import com.google.mlkit.genai.texttospeech.speechSynthesizerOptions
 import com.nanoagent.app.data.settings.AgentSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
 /**
  * On-device ML Kit GenAI Text-to-Speech engine delivering human-like neural voices,
- * voice downloads, word-level RangeStart highlighting, and instant stop for barge-in.
+ * cached voice/status metadata (eliminating per-sentence IPC overhead), word-level RangeStart
+ * highlighting, and instant stop for barge-in.
  */
 class MlKitTtsEngine : TtsEngine {
 
+    private val cacheMutex = Mutex()
     private var client: SpeechSynthesizer? = null
+    private var clientLocaleTag: String? = null
+    private var cachedVoices: List<VoiceInfo> = emptyList()
+    private var cachedReadyVoiceName: String? = null
+    private var cachedVoiceInfo: VoiceInfo? = null
+    private var cachedCapabilities: TtsCapabilities? = null
     private var activeSpeakJob: Job? = null
 
-    private fun getOrCreateClient(locale: Locale): SpeechSynthesizer {
-        return client ?: SpeechSynthesis.getClient(speechSynthesizerOptions(locale)).also {
+    private fun getOrCreateClientLocked(localeTag: String): SpeechSynthesizer {
+        val existing = client
+        if (existing != null && clientLocaleTag == localeTag) {
+            return existing
+        }
+        runCatching {
+            existing?.stop()
+            existing?.close()
+        }
+        cachedVoices = emptyList()
+        cachedReadyVoiceName = null
+        cachedVoiceInfo = null
+        cachedCapabilities = null
+
+        val locale = Locale.forLanguageTag(localeTag)
+        return SpeechSynthesis.getClient(speechSynthesizerOptions(locale)).also {
             client = it
+            clientLocaleTag = localeTag
         }
     }
 
+    /**
+     * Pre-warms ML Kit TTS client, supported voice list, and availability status in the background
+     * when entering Voice Mode so the first sentence speaks with zero IPC setup delay.
+     */
+    suspend fun warmup(settings: AgentSettings) {
+        runCatching { resolveReadyVoice(settings) }
+    }
+
     override suspend fun checkCapabilities(settings: AgentSettings): TtsCapabilities {
-        val locale = Locale.forLanguageTag(settings.voiceLocaleTag)
-        val synthesizer = runCatching { getOrCreateClient(locale) }.getOrElse { err ->
-            return TtsCapabilities(
-                engineName = "ML Kit GenAI TTS",
-                isAvailable = false,
-                voices = emptyList(),
-                detail = err.localizedMessage ?: "Unable to initialize ML Kit TTS"
-            )
+        val localeTag = settings.voiceLocaleTag
+        val preferred = settings.preferredTtsVoiceName
+        cacheMutex.withLock {
+            val cached = cachedCapabilities
+            if (cached != null && clientLocaleTag == localeTag && cachedReadyVoiceName == preferred) {
+                return cached
+            }
         }
 
-        val supportedVoices = runCatching { synthesizer.getSupportedVoices(locale) }
-            .getOrDefault(emptyList())
-            .ifEmpty { runCatching { synthesizer.getSupportedVoices() }.getOrDefault(emptyList()) }
+        val locale = Locale.forLanguageTag(localeTag)
+        val synthesizer = cacheMutex.withLock {
+            runCatching { getOrCreateClientLocked(localeTag) }.getOrNull()
+        } ?: return TtsCapabilities(
+            engineName = "ML Kit GenAI TTS",
+            isAvailable = false,
+            voices = emptyList(),
+            detail = "Unable to initialize ML Kit TTS"
+        )
 
+        val supportedVoices = getOrFetchVoices(synthesizer, locale)
         if (supportedVoices.isEmpty()) {
             return TtsCapabilities(
                 engineName = "ML Kit GenAI TTS",
@@ -58,7 +95,7 @@ class MlKitTtsEngine : TtsEngine {
             )
         }
 
-        val sampleVoice = pickVoice(supportedVoices, settings.preferredTtsVoiceName)
+        val sampleVoice = pickVoice(supportedVoices, preferred)
         val statusResult = runCatching { synthesizer.checkStatus(sampleVoice) }.getOrNull()
         val available = statusResult != null && statusResult.status != FeatureStatus.UNAVAILABLE
         val detail = when {
@@ -79,40 +116,31 @@ class MlKitTtsEngine : TtsEngine {
             )
         }
 
-        return TtsCapabilities(
+        val caps = TtsCapabilities(
             engineName = "ML Kit GenAI TTS",
             isAvailable = available,
             voices = options,
             detail = detail
         )
+        cacheMutex.withLock {
+            if (statusResult?.status == FeatureStatus.AVAILABLE) {
+                cachedReadyVoiceName = preferred
+                cachedVoiceInfo = sampleVoice
+                cachedCapabilities = caps
+            }
+        }
+        return caps
     }
 
     override fun speak(text: String, settings: AgentSettings): Flow<TtsEvent> = channelFlow {
-        val locale = Locale.forLanguageTag(settings.voiceLocaleTag)
-        val synthesizer = runCatching { getOrCreateClient(locale) }.getOrElse { err ->
-            send(TtsEvent.Error(err.localizedMessage ?: "ML Kit TTS init failed"))
+        val resolved = resolveReadyVoice(settings)
+        if (resolved == null) {
+            send(TtsEvent.Error("ML Kit GenAI TTS unavailable on this device"))
             return@channelFlow
         }
+        val (synthesizer, voice, status) = resolved
 
-        val voices = runCatching { synthesizer.getSupportedVoices(locale) }
-            .getOrDefault(emptyList())
-            .ifEmpty { runCatching { synthesizer.getSupportedVoices() }.getOrDefault(emptyList()) }
-
-        if (voices.isEmpty()) {
-            send(TtsEvent.Error("ML Kit GenAI TTS voices unavailable on this device"))
-            return@channelFlow
-        }
-
-        val voice = pickVoice(voices, settings.preferredTtsVoiceName)
-        val statusResult = runCatching { synthesizer.checkStatus(voice) }.getOrNull()
-        if (statusResult == null || statusResult.status == FeatureStatus.UNAVAILABLE) {
-            val reason = statusResult?.unavailableReason?.let(::describeUnavailableReason)
-                ?: "ML Kit GenAI TTS unavailable"
-            send(TtsEvent.Error(reason))
-            return@channelFlow
-        }
-
-        if (statusResult.status == FeatureStatus.DOWNLOADABLE) {
+        if (status == FeatureStatus.DOWNLOADABLE) {
             send(TtsEvent.DownloadProgress("Downloading neural voice ${friendlyVoiceTitle(voice.name)}..."))
             var completed = false
             runCatching {
@@ -130,6 +158,10 @@ class MlKitTtsEngine : TtsEngine {
                 }
             }
             if (!completed) return@channelFlow
+            cacheMutex.withLock {
+                cachedReadyVoiceName = settings.preferredTtsVoiceName
+                cachedVoiceInfo = voice
+            }
         }
 
         val request = SpeechSynthesizerRequest(
@@ -201,6 +233,67 @@ class MlKitTtsEngine : TtsEngine {
             client?.close()
         }
         client = null
+        clientLocaleTag = null
+        cachedVoices = emptyList()
+        cachedReadyVoiceName = null
+        cachedVoiceInfo = null
+        cachedCapabilities = null
+    }
+
+    private suspend fun getOrFetchVoices(synthesizer: SpeechSynthesizer, locale: Locale): List<VoiceInfo> {
+        cacheMutex.withLock {
+            if (cachedVoices.isNotEmpty() && clientLocaleTag == locale.toLanguageTag()) {
+                return cachedVoices
+            }
+        }
+        val voices = runCatching { synthesizer.getSupportedVoices(locale) }
+            .getOrDefault(emptyList())
+            .ifEmpty { runCatching { synthesizer.getSupportedVoices() }.getOrDefault(emptyList()) }
+        if (voices.isNotEmpty()) {
+            cacheMutex.withLock { cachedVoices = voices }
+        }
+        return voices
+    }
+
+    private suspend fun resolveReadyVoice(
+        settings: AgentSettings
+    ): Triple<SpeechSynthesizer, VoiceInfo, Int>? {
+        val localeTag = settings.voiceLocaleTag
+        val preferred = settings.preferredTtsVoiceName
+
+        // Fast-path: zero Binder IPC calls when client and voice are already verified ready
+        cacheMutex.withLock {
+            val syn = client
+            val voice = cachedVoiceInfo
+            if (syn != null &&
+                voice != null &&
+                clientLocaleTag == localeTag &&
+                cachedReadyVoiceName == preferred
+            ) {
+                return Triple(syn, voice, FeatureStatus.AVAILABLE)
+            }
+        }
+
+        val synthesizer = cacheMutex.withLock {
+            runCatching { getOrCreateClientLocked(localeTag) }.getOrNull()
+        } ?: return null
+
+        val locale = Locale.forLanguageTag(localeTag)
+        val voices = getOrFetchVoices(synthesizer, locale)
+        if (voices.isEmpty()) return null
+
+        val voice = pickVoice(voices, preferred)
+        val statusResult = runCatching { synthesizer.checkStatus(voice) }.getOrNull()
+            ?: return null
+        if (statusResult.status == FeatureStatus.UNAVAILABLE) return null
+
+        if (statusResult.status == FeatureStatus.AVAILABLE) {
+            cacheMutex.withLock {
+                cachedReadyVoiceName = preferred
+                cachedVoiceInfo = voice
+            }
+        }
+        return Triple(synthesizer, voice, statusResult.status)
     }
 
     private fun pickVoice(voices: List<VoiceInfo>, preferredName: String): VoiceInfo {

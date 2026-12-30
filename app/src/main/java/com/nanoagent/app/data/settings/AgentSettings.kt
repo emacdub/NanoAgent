@@ -193,7 +193,7 @@ data class AgentSettings(
     val autoSpeakInChat: Boolean = false,
 
     // Natural Hands-Free Voice Loop (Auto End-of-Prompt & Barge-In)
-    val autoEndOfSpeechMs: Long = 1150L,
+    val autoEndOfSpeechMs: Long = 850L,
     val smartTrailingPauseExtension: Boolean = true,
     val useNeuralSileroVad: Boolean = true,
     val enableBargeIn: Boolean = true,

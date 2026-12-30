@@ -27,7 +27,7 @@ object EndOfPromptDetector {
         currentTranscript: String,
         smartExtensionEnabled: Boolean
     ): Long {
-        val clampedBase = baseSilenceMs.coerceIn(650L, 4000L)
+        val clampedBase = baseSilenceMs.coerceIn(550L, 4000L)
         if (!smartExtensionEnabled) return clampedBase
 
         val trimmed = currentTranscript.trim()
@@ -45,27 +45,27 @@ object EndOfPromptDetector {
 
         // Comma or ellipsis strongly indicates the speaker is mid-thought
         if (lastChar == ',' || trimmed.endsWith("...") || lastChar == ';') {
-            return (clampedBase + 750L).coerceAtMost(4200L)
+            return (clampedBase + 650L).coerceAtMost(4200L)
         }
 
         // Trailing conjunction, preposition, or filler word -> give speaker breathing room
         if (lastWord in TRAILING_CONTINUATION_WORDS) {
-            return (clampedBase + 750L).coerceAtMost(4200L)
+            return (clampedBase + 650L).coerceAtMost(4200L)
         }
 
         // Complete question or punctuation-terminated sentence -> respond crisply
         if ((lastChar == '?' || lastChar == '!' || lastChar == '.') && words.size >= 3) {
-            return (clampedBase * 0.80f).toLong().coerceAtLeast(700L)
+            return (clampedBase * 0.72f).toLong().coerceAtLeast(550L)
         }
 
         // Crisp 1-word command like "stop" or "yes"
         if (words.size == 1 && lastWord in CRISP_SHORT_COMMANDS) {
-            return (clampedBase * 0.85f).toLong().coerceAtLeast(750L)
+            return (clampedBase * 0.75f).toLong().coerceAtLeast(580L)
         }
 
         // Very short 1-2 word fragment might be start of a longer prompt
         if (words.size <= 2) {
-            return (clampedBase + 350L).coerceAtMost(3600L)
+            return (clampedBase + 200L).coerceAtMost(3600L)
         }
 
         return clampedBase

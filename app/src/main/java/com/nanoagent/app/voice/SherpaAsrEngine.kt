@@ -20,21 +20,24 @@ import com.nanoagent.app.data.models.OnDeviceModelCatalog
 import com.nanoagent.app.data.models.SherpaAsrArch
 import com.nanoagent.app.data.settings.AgentSettings
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.sqrt
 
 /**
  * Advanced on-device neural ASR engine backed by Sherpa-ONNX v2.0.4.
  * Supports Moonshine Tiny/Base, NVIDIA Parakeet TDT 0.6B, Whisper Tiny/Base, and SenseVoice
- * paired with Silero VAD + adaptive noise floor + smart end-of-prompt detection and barge-in pre-roll audio.
+ * paired with pooled Silero VAD + adaptive noise floor + non-blocking partial decodes +
+ * trailing-silence trimming and barge-in pre-roll audio.
  */
 class SherpaAsrEngine(
     private val downloadManager: ModelDownloadManager,
@@ -49,6 +52,19 @@ class SherpaAsrEngine(
     private fun resolveSpec(settings: AgentSettings): DownloadableModelSpec? {
         val catalogId = settings.sttEngine.sherpaCatalogId ?: return null
         return OnDeviceModelCatalog.findById(catalogId)
+    }
+
+    /**
+     * Pre-warms the selected Sherpa-ONNX ASR recognizer and Silero VAD into memory.
+     */
+    suspend fun warmup(settings: AgentSettings) = withContext(Dispatchers.IO) {
+        val spec = resolveSpec(settings) ?: return@withContext
+        if (downloadManager.isInstalled(spec)) {
+            runCatching { getOrLoadRecognizer(spec) }
+        }
+        if (settings.useNeuralSileroVad && vadHelper.isInstalled()) {
+            runCatching { vadHelper.warmupDefault() }
+        }
     }
 
     override suspend fun checkCapabilities(settings: AgentSettings): SttCapabilities {
@@ -133,7 +149,7 @@ class SherpaAsrEngine(
             }.getOrNull()
 
             val vad = if (settings.useNeuralSileroVad) {
-                vadHelper.createVad(
+                vadHelper.acquireVad(
                     threshold = 0.45f,
                     minSilenceDurationSec = 0.35f,
                     minSpeechDurationSec = 0.16f
@@ -156,14 +172,18 @@ class SherpaAsrEngine(
             var consecutiveSpeechFrames = 0
             var silenceDurationMs = 0L
             var totalSpeechMs = 0L
+            var lastSpeechSampleEnd = 0
             var lastPartialDecodeAtMs = 0L
-            var latestPartialText = ""
+            val latestPartialText = AtomicReference("")
             var initialSilenceMs = 0L
+            val partialDecodeInFlight = AtomicBoolean(false)
+            var partialJob: Job? = null
 
             // If barge-in captured pre-roll audio, seed it immediately so interruption words aren't clipped!
             if (preRollAudio != null && preRollAudio.isNotEmpty()) {
                 speechStarted = true
                 for (s in preRollAudio) speechSamples.add(s)
+                lastSpeechSampleEnd = speechSamples.size
                 totalSpeechMs = (preRollAudio.size * 1000L) / sampleRate
                 vad?.acceptWaveform(preRollAudio)
             }
@@ -222,6 +242,7 @@ class SherpaAsrEngine(
                                 for (i in 0 until preSpeechCount) {
                                     speechSamples.add(preSpeechRing[(startIdx + i) % preSpeechCapacity])
                                 }
+                                lastSpeechSampleEnd = speechSamples.size
                                 totalSpeechMs = (speechSamples.size * 1000L) / sampleRate
                             }
                         } else {
@@ -240,37 +261,45 @@ class SherpaAsrEngine(
 
                         if (isSpeechFrame) {
                             silenceDurationMs = 0L
+                            lastSpeechSampleEnd = speechSamples.size
                             trySend(SttEvent.EndOfSpeechProgress(0f))
                         } else {
                             silenceDurationMs += frameDurationMs
                         }
 
-                        // Run fast incremental partial decode for live transcript feedback (~950ms cadence)
+                        // Offload partial decode to background coroutine so AudioRecord.read() NEVER stalls!
                         val nowMs = System.currentTimeMillis()
                         val supportsFastPartial = spec.asrArch == SherpaAsrArch.MOONSHINE ||
                             spec.asrArch == SherpaAsrArch.SENSE_VOICE ||
                             spec.asrArch == SherpaAsrArch.WHISPER
                         if (supportsFastPartial &&
                             totalSpeechMs >= 800L &&
-                            nowMs - lastPartialDecodeAtMs >= 950L &&
-                            speechSamples.size <= sampleRate * 16
+                            nowMs - lastPartialDecodeAtMs >= 900L &&
+                            speechSamples.size <= sampleRate * 16 &&
+                            partialDecodeInFlight.compareAndSet(false, true)
                         ) {
                             lastPartialDecodeAtMs = nowMs
                             val snapshot = speechSamples.toFloatArray()
-                            val partial = decodeAudio(recognizer, snapshot)
-                            if (partial.isNotBlank() && partial != latestPartialText) {
-                                latestPartialText = partial
-                                send(SttEvent.PartialTranscript(partial))
+                            partialJob = launch(Dispatchers.Default) {
+                                try {
+                                    val partial = decodeAudio(recognizer, snapshot)
+                                    if (partial.isNotBlank() && partial != latestPartialText.get()) {
+                                        latestPartialText.set(partial)
+                                        trySend(SttEvent.PartialTranscript(partial))
+                                    }
+                                } finally {
+                                    partialDecodeInFlight.set(false)
+                                }
                             }
                         }
 
                         val targetSilenceMs = EndOfPromptDetector.computeSilenceWindowMs(
                             baseSilenceMs = settings.autoEndOfSpeechMs,
-                            currentTranscript = latestPartialText,
+                            currentTranscript = latestPartialText.get(),
                             smartExtensionEnabled = settings.smartTrailingPauseExtension
                         )
 
-                        if (silenceDurationMs > 220L) {
+                        if (silenceDurationMs > 180L) {
                             val progress = (silenceDurationMs.toFloat() / targetSilenceMs.toFloat()).coerceIn(0f, 1f)
                             trySend(SttEvent.EndOfSpeechProgress(progress))
                         }
@@ -281,11 +310,19 @@ class SherpaAsrEngine(
                     }
                 }
 
+                partialJob?.cancel()
                 trySend(SttEvent.EndOfSpeechProgress(0f))
                 trySend(SttEvent.AudioLevel(0f))
 
-                if (speechSamples.size >= sampleRate / 4) {
-                    val audioArray = speechSamples.toFloatArray()
+                // Trim excess trailing silence (keep crisp 200ms tail) to accelerate final ONNX decode
+                val trimmedEnd = if (lastSpeechSampleEnd > 0) {
+                    (lastSpeechSampleEnd + (sampleRate / 5)).coerceAtMost(speechSamples.size)
+                } else {
+                    speechSamples.size
+                }
+
+                if (trimmedEnd >= sampleRate / 4) {
+                    val audioArray = FloatArray(trimmedEnd) { idx -> speechSamples[idx] }
                     val finalTranscript = decodeAudio(recognizer, audioArray)
                     if (finalTranscript.isNotBlank()) {
                         send(SttEvent.FinalTranscript(finalTranscript))
@@ -298,11 +335,17 @@ class SherpaAsrEngine(
             } catch (e: Exception) {
                 send(SttEvent.Error(e.localizedMessage ?: "Sherpa ASR error", isRecoverable = true))
             } finally {
+                partialJob?.cancel()
                 runCatching { record.stop() }
                 runCatching { aec?.release() }
                 runCatching { ns?.release() }
                 runCatching { record.release() }
-                runCatching { vad?.release() }
+                vadHelper.releaseVad(
+                    vad = vad,
+                    threshold = 0.45f,
+                    minSilenceDurationSec = 0.35f,
+                    minSpeechDurationSec = 0.16f
+                )
             }
         }
     }
