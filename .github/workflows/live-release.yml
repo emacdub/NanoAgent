@@ -1,0 +1,137 @@
+name: Build & Publish Live Android Updates
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Download Sherpa-ONNX Android AAR
+        run: |
+          mkdir -p app/libs
+          if [ ! -f app/libs/sherpa-onnx-2.0.4.aar ]; then
+            curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar" \
+              -o app/libs/sherpa-onnx-2.0.4.aar
+          fi
+
+      - name: Build APK & Run Unit Tests
+        env:
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          VERSION_CODE=$((10 + RUN_NUM))
+          VERSION_NAME="1.1.${RUN_NUM}"
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          chmod +x gradlew
+          ./gradlew assembleDebug testDebugUnitTest \
+            -PappVersionCode="${VERSION_CODE}" \
+            -PappVersionName="${VERSION_NAME}" \
+            --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "NanoAgent-v${VERSION_NAME}.apk"
+
+      - name: Publish GitHub Release (Live APK Host)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION_NAME }}
+          name: NanoAgent v${{ env.VERSION_NAME }}
+          generate_release_notes: true
+          files: NanoAgent-v${{ env.VERSION_NAME }}.apk
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Generate Live Update Manifest & Download Page (GitHub Pages)
+        env:
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          mkdir -p dist
+          APK_URL="https://github.com/${REPO}/releases/download/v${VERSION_NAME}/NanoAgent-v${VERSION_NAME}.apk"
+          PAGES_BASE="https://${OWNER}.github.io/${REPO_NAME}"
+          cat > dist/latest.json <<EOF
+          {
+            "versionCode": ${VERSION_CODE},
+            "versionName": "${VERSION_NAME}",
+            "apkUrl": "${APK_URL}",
+            "releaseNotes": "Automated live build v${VERSION_NAME} (code ${VERSION_CODE}) from main."
+          }
+          EOF
+          cat > dist/index.html <<EOF
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width,initial-scale=1" />
+            <title>NanoAgent — On-Device Android AI Agent</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #0a0f1a; color: #f1f5f9; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 24px; }
+              .card { max-width: 520px; background: #111827; border: 1px solid #1e293b; border-radius: 20px; padding: 28px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+              .btn { display: inline-block; margin-top: 18px; padding: 14px 24px; border-radius: 12px; background: #38bdf8; color: #031524; font-weight: 700; text-decoration: none; }
+              .btn-secondary { display: inline-block; margin-top: 12px; margin-left: 8px; padding: 12px 18px; border-radius: 12px; background: #1e293b; color: #e2e8f0; font-weight: 600; text-decoration: none; }
+              code { display: inline-block; margin-top: 6px; background: #1e293b; padding: 6px 10px; border-radius: 8px; font-size: 13px; word-break: break-all; color: #7dd3fc; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>NanoAgent</h1>
+              <p>On-Device Android AI Agent (Gemma 4 E4B/E2B via AICore &amp; LiteRT-LM + Local Neural ASR &amp; TTS)</p>
+              <p><strong>Latest Version:</strong> v${VERSION_NAME} (build ${VERSION_CODE})</p>
+              <div>
+                <a class="btn" href="${APK_URL}">Download Android APK</a>
+                <a class="btn-secondary" href="https://github.com/${REPO}/releases">All Releases</a>
+              </div>
+              <p style="margin-top:22px;font-size:13px;color:#94a3b8;">
+                In-App Live Update Feed URL (pre-configured in Settings):<br/>
+                <code>${PAGES_BASE}/latest.json</code>
+              </p>
+            </div>
+          </body>
+          </html>
+          EOF
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy-pages:
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

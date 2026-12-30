@@ -1,0 +1,21 @@
+# Gradle & Android build artifacts
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Local environment & IDE files
+local.properties
+.idea/
+*.iml
+.cxx/
+.externalNativeBuild/
+.DS_Store
+
+# Large downloaded AAR (auto-fetched by CI workflow)
+app/libs/*.aar
